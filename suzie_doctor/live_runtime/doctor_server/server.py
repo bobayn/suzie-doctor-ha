@@ -44,6 +44,7 @@ ALLOWED_NETWORKS = [
 MAX_BODY = 256 * 1024
 
 FIELD_ACTION_POLICIES = {
+    "template.weather.migrate": {"primitive":"weather_template_options_migrate","reversibility":"LOCAL_FILE_BACKUP_AUTO_ROLLBACK","blast_radius":"TEMPLATE_ENTITIES_RELOAD","checkpoint_required":False,"rollback_available":False,"exact_target_fields":["domain","issue_id"],"attempt_limit":1,"cooldown_seconds":900,"disconnect_expected":False},
     "integration.reload": {"primitive":"reload_config_entry_verified","reversibility":"REVERSIBLE_RUNTIME","blast_radius":"TARGET_INTEGRATION","checkpoint_required":False,"rollback_available":False,"exact_target_fields":["entry_id"],"attempt_limit":1,"cooldown_seconds":60,"disconnect_expected":False},
     "mount.reload": {"primitive":"reload_mount","reversibility":"REVERSIBLE_RUNTIME","blast_radius":"TARGET_MOUNT","checkpoint_required":False,"rollback_available":False,"exact_target_fields":["name"],"attempt_limit":1,"cooldown_seconds":60,"disconnect_expected":False},
     "addon.restart": {"primitive":"restart_addon","reversibility":"REVERSIBLE_RUNTIME","blast_radius":"TARGET_ADDON","checkpoint_required":False,"rollback_available":False,"exact_target_fields":["slug"],"attempt_limit":1,"cooldown_seconds":120,"disconnect_expected":False},
@@ -2263,6 +2264,16 @@ class DoctorServer:
                 raise web.HTTPBadRequest(text=f"Field action target mismatch for {field}")
             if field not in action_args:
                 action_args[field]=exact_target.get(field)
+        if action_name == "template.weather.migrate":
+            issue_id = exact_target.get("issue_id", "")
+            problem = case.get("problem") or {}
+            repair = problem.get("active_repair") or {}
+            if (set(exact_target) != {"domain","issue_id"} or exact_target.get("domain")!="template"
+                    or not isinstance(issue_id,str) or re.fullmatch(r"deprecated_weather_template_options_[0-9a-f]{16}",issue_id) is None
+                    or action_args != exact_target or repair.get("domain")!="template"
+                    or repair.get("issue_id")!=issue_id
+                    or repair.get("translation_key")!="deprecated_weather_template_options"):
+                raise web.HTTPBadRequest(text="Weather migration requires the exact active Repair of the claimed Case")
         if action_name == "http.ssl_profile.update":
             # Exact, bounded HTTPS Repair only; never a generic config editor.
             if exact_target.get("domain") != "http" or exact_target.get("issue_id") != "ssl_profile_outdated":

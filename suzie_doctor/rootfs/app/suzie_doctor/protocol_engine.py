@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from .db import Database
+from .weather_template_migration import repair_weather
 from .repair_identity import repair_matches_identity
 from .http_ssl_profile_repair import (
     stage_http_ssl_profile,
@@ -65,6 +66,7 @@ class ProtocolEngine:
         "verify_recorder_write",
         "ha_repair_absent",
         "http_ssl_profile_upgrade",
+        "weather_template_options_migrate",
         "wait",
     }
     SUPPORTED_TRIGGER_TYPES = {
@@ -1420,6 +1422,11 @@ class ProtocolEngine:
             if not isinstance(result, dict) or result.get("ok") is not True:
                 raise ProtocolError(f"mount reload failed: {result}")
             return result
+
+        if name == "weather_template_options_migrate":
+            if env.get("field_action_authorized") is not True:
+                raise ProtocolError("Weather migration requires signed Field authorization")
+            return await repair_weather(self.ha, str(resolved.get("domain") or ""), str(resolved.get("issue_id") or ""))
 
         if name == "http_ssl_profile_upgrade":
             if env.get("field_action_authorized") is not True:
