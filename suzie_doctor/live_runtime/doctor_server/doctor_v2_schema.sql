@@ -293,3 +293,23 @@ CREATE TABLE IF NOT EXISTS doctor_wilson_knowledge_updates (
 );
 CREATE INDEX IF NOT EXISTS doctor_wilson_knowledge_type_idx
     ON doctor_wilson_knowledge_updates(knowledge_type, created_at);
+
+-- Wilson durable submission journal: rejected drafts survive session loss.
+CREATE TABLE IF NOT EXISTS doctor_wilson_submission_drafts(
+    draft_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    wilson_job_id INTEGER NOT NULL REFERENCES doctor_v2_wilson_jobs(wilson_job_id),
+    submission_sha256 TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    requested_cursor TEXT,
+    failed INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL,
+    error TEXT,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(wilson_job_id,submission_sha256)
+);
+CREATE TABLE IF NOT EXISTS doctor_wilson_commit_receipts(
+    wilson_job_id INTEGER PRIMARY KEY REFERENCES doctor_v2_wilson_jobs(wilson_job_id),
+    submission_sha256 TEXT NOT NULL,
+    receipt_json TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);

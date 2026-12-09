@@ -5,6 +5,7 @@ import asyncio
 import base64
 import hashlib
 import ipaddress
+import os
 import json
 import re
 import secrets
@@ -34,12 +35,14 @@ from case_journal import (
 from command_bridge import ClientCommandBridge, CommandBridgeError
 from doctor_v2_extension import V2Extension
 from protocol_factory import build_card as build_generated_protocol_card
+from wake_protocol import prepare as prepare_wake_protocol
 
 SERVER_VERSION = "0.2.28-v2-dev"
 CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 ALLOWED_NETWORKS = [
-    ipaddress.ip_network("192.168.0.0/24"),
-    ipaddress.ip_network("10.8.0.0/24"),
+    ipaddress.ip_network(network.strip())
+    for network in os.environ.get("SUZIE_DOCTOR_ALLOWED_NETWORKS", "127.0.0.0/8,::1/128").split(",")
+    if network.strip()
 ]
 MAX_BODY = 256 * 1024
 
@@ -73,6 +76,143 @@ CLIENT_COMMAND_TOOLS = {
     "supervisor.mounts.list",
     "supervisor.backups.list",
 }
+
+
+WAKE_READ_TOOLS = frozenset({
+    "doctor.capabilities", "doctor.suite", "ha.config.read", "ha.repairs.list", "ha.config_entries.list",
+    "supervisor.info", "supervisor.host.info", "supervisor.core.info",
+    "supervisor.network.info", "supervisor.addons.list", "supervisor.mounts.list",
+    "supervisor.backups.list",
+})
+
+def valid_wake_read_args(tool_name, arguments):
+    if tool_name == "doctor.diagnose":
+        if not isinstance(arguments, dict) or set(arguments)-{"evidence","execute","risk_assessment"}:
+            return False
+        e=arguments.get("evidence")
+        return (arguments.get("execute") is False and isinstance(e,dict)
+                and e.get("routing_intent") == "FIELD_CASE_DIAGNOSTIC"
+                and type(e.get("field_case_id")) is int and e["field_case_id"]>0
+                and not any(e.get(k) for k in ("experimental_protocol_id","field_action","field_action_request","execute","explicit_confirmation"))
+                and ("risk_assessment" not in arguments or isinstance(arguments["risk_assessment"],dict)))
+    if tool_name not in WAKE_READ_TOOLS or not isinstance(arguments, dict):
+        return False
+    if tool_name == "ha.config_entries.list":
+        return (set(arguments) <= {"domain"}
+                and isinstance(arguments.get("domain", ""), str)
+                and re.fullmatch(r"[a-z0-9_]{0,64}", arguments.get("domain", "")) is not None)
+    return not arguments
+
+
+def wake_action_risk(value):
+    if not isinstance(value, dict):
+        return None
+    allowed = {"harm_probability":{"LOW","MEDIUM","HIGH"},
+               "irreversibility":{"REVERSIBLE","PARTIALLY_REVERSIBLE","IRREVERSIBLE"},
+               "harm_magnitude":{"LOW","MODERATE","SUBSTANTIAL","CATASTROPHIC"},
+               "decision":{"PROCEED","AVOID"}}
+    if set(value) != set(allowed) | {"rationale"}:
+        return None
+    result = {k:str(value.get(k) or "").strip().upper() for k in allowed}
+    if any(result[k] not in choices for k,choices in allowed.items()):
+        return None
+    if not isinstance(value.get("rationale"),str) or not value["rationale"].strip():
+        return None
+    result["rationale"]=value["rationale"].strip()[:1000]
+    return result
+
+
+WAKE_ACTION_FIELDS = frozenset({"action","exact_target","reason","evidence","risk_assessment",
+                                "expected_result","verify_criterion","checkpoint","rollback","fallback"})
+
+def valid_wake_action_args(a):
+    # Only the existing signed one-shot API. No arbitrary tools or protocol execution.
+    if not isinstance(a,dict) or set(a)-WAKE_ACTION_FIELDS:
+        return False
+    action=a.get("action"); target=a.get("exact_target")
+    if not isinstance(action,dict) or set(action)-{"name","primitive","args"} or not isinstance(target,dict):
+        return False
+    if any(k in action and not isinstance(action[k],str) for k in ("name","primitive")):
+        return False
+    name=action.get("name") or FIELD_ACTION_PRIMITIVE_ALIASES.get(action.get("primitive") or "")
+    policy=FIELD_ACTION_POLICIES.get(name) if isinstance(name,str) else None
+    if not policy or (action.get("primitive") and action["primitive"]!=policy["primitive"]):
+        return False
+    fields=set(policy["exact_target_fields"])
+    if set(target)!=fields or any(not isinstance(v,str) or not v.strip() for v in target.values()):
+        return False
+    action_args=action.get("args",{})
+    if not isinstance(action_args,dict) or set(action_args)-(fields|({"ssl_profile"} if name=="http.ssl_profile.update" else set())):
+        return False
+    if any(k in action_args and action_args[k]!=target[k] for k in fields):
+        return False
+    if name=="http.ssl_profile.update" and (target!={"domain":"http","issue_id":"ssl_profile_outdated"} or action_args.get("ssl_profile")!="intermediate_v6"):
+        return False
+    if name=="template.weather.migrate" and (target.get("domain")!="template" or re.fullmatch(r"deprecated_weather_template_options_[0-9a-f]{16}",target.get("issue_id","")) is None):
+        return False
+    if not wake_action_risk(a.get("risk_assessment")):
+        return False
+    if any(not isinstance(a.get(k),str) or not a[k].strip() for k in ("reason","expected_result")):
+        return False
+    if not isinstance(a.get("evidence"),dict) or not isinstance(a.get("verify_criterion"),dict):
+        return False
+    if a.get("checkpoint") is not None and not isinstance(a["checkpoint"],dict):
+        return False
+    if a.get("rollback") or (a.get("fallback") is not None and not isinstance(a["fallback"],list)):
+        return False
+    return True
+
+
+def wake_action_payload_matches(body,args):
+    if not valid_wake_action_args(args) or set(body)-WAKE_ACTION_FIELDS-{"command_id","field_case_id","routing_intent","request_id"}:
+        return False
+    for key in WAKE_ACTION_FIELDS:
+        left,right=body.get(key),args.get(key)
+        if key=="risk_assessment":
+            left,right=wake_action_risk(left),wake_action_risk(right)
+        elif key in ("rollback","fallback"):
+            left,right=left or [],right or []
+        if canonical_json(left)!=canonical_json(right):
+            return False
+    return True
+
+
+def valid_wake_protocol_args(args):
+    if not isinstance(args,dict) or set(args)-{"evidence","execute","risk_assessment"} or type(args.get("execute")) is not bool:
+        return False
+    e=args.get("evidence")
+    if not isinstance(e,dict) or type(e.get("field_case_id")) is not int or e["field_case_id"]<=0:
+        return False
+    route=e.get("routing_intent")
+    if route not in ("FIELD_CASE_DIAGNOSTIC","FIELD_EXPERIMENTAL_VALIDATION"):
+        return False
+    if any(k in e for k in ("field_action","field_action_request","execute","explicit_confirmation","execution_actor")):
+        return False
+    if route=="FIELD_EXPERIMENTAL_VALIDATION":
+        if not isinstance(e.get("experimental_protocol_id"),str) or not e["experimental_protocol_id"].strip():
+            return False
+    elif e.get("experimental_protocol_id"):
+        return False
+    if args["execute"]:
+        confirmed=e.get("confirmed_disease_id")
+        risk=wake_action_risk(args.get("risk_assessment"))
+        if not isinstance(confirmed,str) or not confirmed.strip() or not risk or risk["decision"]!="PROCEED":
+            return False
+        if risk["irreversibility"]=="IRREVERSIBLE" and risk["harm_probability"]=="HIGH" and risk["harm_magnitude"] in ("SUBSTANTIAL","CATASTROPHIC"):
+            return False
+    elif args.get("risk_assessment") is not None and not wake_action_risk(args["risk_assessment"]):
+        return False
+    return True
+
+def eligible_wake_command(command):
+    from wake_job_access import accepted_job
+    if not valid_wake_read_args(command["tool_name"], json.loads(command["arguments_json"])):
+        return False
+    call_id = json.loads(command["trusted_context_json"]).get("wake_read_call")
+    case_id = command["case_id"]
+    if command["tool_name"] == "doctor.diagnose" and json.loads(command["arguments_json"])["evidence"]["field_case_id"] != case_id:
+        return False
+    return bool(call_id and call_id in (accepted_job("field", case_id), accepted_job("red", case_id)))
 
 
 def utcnow() -> datetime:
@@ -1243,7 +1383,8 @@ class DoctorServer:
     def _case_has_active_field_command(self, case_id: int) -> bool:
         row = self.command_bridge.conn.execute(
             """select 1 from doctor_client_commands
-               where case_id=? and tool_name='doctor.action.request'
+               where case_id=? and (tool_name='doctor.action.request' OR
+                 (tool_name='doctor.diagnose' AND json_extract(arguments_json,'$.execute')=1))
                  and status in ('QUEUED','CLAIMED') limit 1""",
             (int(case_id),),
         ).fetchone()
@@ -1283,9 +1424,51 @@ class DoctorServer:
                 )
         self.v2_ext.sync_field_slots()
 
+    def wake_reap_eligible(self, case, ledger_path=None):
+        # Only read-only interrupted assignments; uncertain execution is never replayed.
+        if case["state"] != "CLAIMED" or not str(case["dialog_id"] or "").startswith("wake:"):
+            return False
+        call_id = str(case["dialog_id"])[5:]
+        from wake_job_access import LEDGER
+        path = Path(ledger_path) if ledger_path is not None else LEDGER
+        with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=2) as db:
+            rows = db.execute("""SELECT d.state FROM delivery d JOIN assigned a USING(request_key)
+                WHERE d.call_id=? AND a.job_id=? AND a.role IN ('field','red')""",
+                (call_id, int(case["case_id"]))).fetchall()
+        if len(rows) != 1 or rows[0][0] not in ("WAITING", "FAILED", "COMPLETED", "TIMEOUT", "CANCELLED"):
+            return False
+        commands = self.journal.conn.execute(
+            "SELECT tool_name,status,arguments_json FROM doctor_client_commands WHERE case_id=?",
+            (int(case["case_id"]),)).fetchall()
+        return all(c["status"] in ("COMPLETED","FAILED","CANCELLED")
+                   and valid_wake_read_args(c["tool_name"],json.loads(c["arguments_json"]))
+                   for c in commands)
+
+    async def wake_recovery_loop(self):
+        while True:
+            try:
+                await self.v2_ext.recover_pending_house_cases()
+                async with self.journal_gate:
+                    actions = self.journal.reap_stale_sessions(
+                        max_requeues=int(self.config.get("stale_session_max_requeues", 2)),
+                        actor="wake_recovery",
+                        eligible=self.wake_reap_eligible)
+                for action in actions:
+                    if action.get("action") == "FAILED":
+                        case = self.journal.get_case(int(action["case_id"]))
+                        await self.v2_ext.field_finished(int(action["case_id"]),
+                            str(case.get("client_id") or ""), "FAILED",
+                            dict(action.get("result") or {"reason":"doctor_session_stale_limit"}))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.db.event("wake_recovery_error", None, {"error": f"{type(exc).__name__}: {exc}"})
+            await asyncio.sleep(15)
+
     async def doctor_dispatch_loop(self) -> None:
         while True:
             try:
+                await self.v2_ext.recover_pending_house_cases()
                 async with self.journal_gate:
                     stale_actions = self.journal.reap_stale_sessions(
                         max_requeues=int(self.config.get("stale_session_max_requeues", 2)),
@@ -1455,11 +1638,31 @@ class DoctorServer:
         except Exception as exc:
             raise self._journal_http_error(exc)
 
+    def assign_wake_case(self,case_id,call_id):
+        case=self.journal.get_case(case_id)
+        ref="wake:"+call_id
+        if case["state"]=="FOR_SUZIE":
+            reservation=self.journal.reserve_web_dispatch(max_doctors=5,target_case_id=case_id,actor=ref)
+            if not reservation:
+                raise web.HTTPConflict(text="Field slot unavailable")
+            case=self.journal.get_case(case_id)
+        if case["state"]=="DISPATCHING":
+            owned=self.journal.conn.execute("SELECT 1 FROM doctor_journal_events WHERE case_id=? AND session_id=? AND action='WEB_DISPATCH_RESERVED' AND actor=?",(case_id,case["doctor_session_id"],ref)).fetchone()
+            if not owned:
+                raise web.HTTPConflict(text="Reservation belongs to a different transport")
+            self.journal.finish_dispatch(case_id=case_id,session_id=case["doctor_session_id"],
+                dispatch_job_id=call_id,dialog_id=ref,conversation_url="",actor="wake")
+        elif case.get("dialog_id")!=ref:
+            raise web.HTTPConflict(text="Case belongs to a different session")
+
     async def doctor_case_claim(self, request: web.Request) -> web.Response:
         body = await self.doctor_json_body(request)
         try:
             case_id = int(request.match_info["case_id"])
             async with self.journal_gate:
+                from routing_identity import validate_case_route
+                if not validate_case_route(self.v2_ext.runtime.conn,case_id):
+                    raise JournalConflict("ROUTING_REVIEW_REQUIRED: historical CASE quarantined")
                 result = self.journal.claim(
                     case_id=case_id,
                     actor="doctor_suzie",
@@ -1503,6 +1706,130 @@ class DoctorServer:
         except Exception as exc:
             raise self._journal_http_error(exc)
 
+    def wake_action_owner(self, client_id, case_id, expected_call=None):
+        from wake_job_access import accepted_job
+        # Preserve the original House-dispatched provenance requirement.
+        case=self.field_action_case_authorized(client_id=client_id,case_id=case_id)
+        call=accepted_job("field",case_id) or accepted_job("red",case_id)
+        if not call or (expected_call is not None and call!=expected_call) or case.get("dialog_id")!="wake:"+call:
+            raise web.HTTPForbidden(text="Field treatment requires current exact Wake ownership")
+        try:
+            if datetime.fromisoformat(case["lease_expires"])<=utcnow():
+                raise ValueError("expired")
+        except (TypeError,ValueError,KeyError):
+            raise web.HTTPForbidden(text="Field treatment claim expired")
+        return call
+
+    def wake_command_eligible(self, row):
+        if row["tool_name"]=="doctor.diagnose":
+            try:
+                args=json.loads(row["arguments_json"])
+                ctx=json.loads(row["trusted_context_json"])
+                call=ctx.get("wake_protocol_call")
+                if call:
+                    if ctx.get("source")!="doctor_ai" or ctx.get("case_id")!=row["case_id"] or not valid_wake_protocol_args(args):
+                        return False
+                    if args["evidence"]["field_case_id"]!=row["case_id"]:
+                        return False
+                    self.wake_protocol_owner(row["client_id"],row["case_id"],args,call)
+                    return True
+            except (web.HTTPException,ValueError,TypeError,KeyError,JournalNotFound,JournalConflict):
+                return False
+        if row["tool_name"]!="doctor.action.request":
+            return eligible_wake_command(row)
+        try:
+            args=json.loads(row["arguments_json"])
+            ctx=json.loads(row["trusted_context_json"])
+            call=ctx.get("wake_action_call")
+            if not call or not valid_wake_action_args(args) or ctx.get("source")!="doctor_ai" or ctx.get("case_id")!=row["case_id"]:
+                return False
+            return self.wake_action_owner(row["client_id"],row["case_id"],call)==call
+        except (web.HTTPException,ValueError,TypeError,KeyError,JournalNotFound,JournalConflict):
+            return False
+
+    def wake_protocol_owner(self,client_id,case_id,args,expected_call=None):
+        call=self.wake_action_owner(client_id,case_id,expected_call)
+        evidence=args["evidence"]
+        if evidence["field_case_id"]!=case_id:
+            raise web.HTTPForbidden(text="Protocol Case mismatch")
+        if evidence.get("routing_intent")=="FIELD_EXPERIMENTAL_VALIDATION":
+            protocol=evidence["experimental_protocol_id"]
+            self.experimental_case_authorized(client_id=client_id,case_id=case_id,protocol_id=protocol)
+            candidate=self.v2_ext.runtime.store.protocol_candidate(protocol)
+            if not candidate or candidate.get("state") not in {"CANDIDATE","FIELD_TESTING","VALIDATED_1_3","VALIDATED_2_3"} or (candidate.get("candidate") or {}).get("controlled_test"):
+                raise web.HTTPForbidden(text="Experimental candidate not in real Field validation")
+        return call
+
+    def wake_protocol_authorized(self,body,client_id):
+        cid=body.get("field_case_id")
+        if type(cid) is not int or cid<=0:
+            raise web.HTTPForbidden(text="invalid protocol Case")
+        rows=self.command_bridge.conn.execute(
+            "SELECT command_id FROM doctor_client_commands WHERE client_id=? AND case_id=? AND tool_name='doctor.diagnose' AND status='CLAIMED'",
+            (client_id,cid)).fetchall()
+        if len(rows)!=1:
+            raise web.HTTPForbidden(text="Protocol requires one exact claimed command")
+        command=self.command_bridge.get(rows[0]["command_id"])
+        args=command.get("arguments") or {}
+        ctx=command.get("trusted_context") or {}
+        call=ctx.get("wake_protocol_call")
+        if not call or ctx.get("source")!="doctor_ai" or ctx.get("case_id")!=cid or not valid_wake_protocol_args(args):
+            raise web.HTTPForbidden(text="Protocol has no trusted Wake binding")
+        if canonical_json(args["evidence"])!=canonical_json(body):
+            raise web.HTTPForbidden(text="Protocol payload differs from claimed command")
+        self.wake_protocol_owner(client_id,cid,args,call)
+        try:
+            if datetime.fromisoformat(command["lease_expires"])<=utcnow():
+                raise ValueError("expired")
+        except (TypeError,ValueError,KeyError):
+            raise web.HTTPForbidden(text="Protocol command lease expired")
+        if command.get("signed_package"):
+            raise web.HTTPConflict(text="Protocol package already issued; no replay")
+        return command
+
+    def wake_issue_protocol(self,command,card,body,experimental=False):
+        if not command or not command.get("arguments",{}).get("execute"):
+            return None,"diagnostic consultation only"
+        client=command["client_id"]; cid=command["case_id"]; cmd=command["command_id"]
+        case=self.journal.get_case(cid)
+        def prohibited(value):
+            return self.field_action_owner_prohibition(exact_target=value,action={})
+        if not experimental and (case.get("problem") or {}).get("house_directive")=="VALIDATE_FIRST":
+            return None,"House VALIDATE_FIRST must be evaluated first; no implicit alternative execution"
+        guarded,reason=prepare_wake_protocol(card,case.get("problem") or {},body,experimental,prohibited)
+        if not guarded:
+            return None,reason
+        protocol=guarded["protocol"]["id"]
+        # Do not issue the same protocol again for this Case after a prior package,
+        # even when a response was lost, regardless of transport generation.
+        prior=self.command_bridge.conn.execute(
+            "SELECT package_json FROM doctor_client_commands WHERE case_id=? AND tool_name='doctor.diagnose' AND command_id<>? AND package_json IS NOT NULL",
+            (cid,cmd)).fetchall()
+        if any((json.loads(r[0] or "{}") or {}).get("protocol_id")==protocol for r in prior):
+            return None,"same protocol already issued in this Case"
+        # Earlier transport did not store signed diagnosis packages. Do not replay old attempted execution.
+        older=self.command_bridge.conn.execute(
+            "SELECT arguments_json,result_json FROM doctor_client_commands WHERE case_id=? AND tool_name='doctor.diagnose' AND command_id<>?",
+            (cid,cmd)).fetchall()
+        for row in older:
+            old=json.loads(row[0] or "{}")
+            if old.get("execute"):
+                results=json.loads(row[1] or "{}").get("execution_results") or []
+                if not results or any(isinstance(x,dict) and x.get("protocol_id")==protocol for x in results):
+                    return None,"prior protocol attempt or uncertain result requires review"
+        current=self.wake_protocol_authorized(body,client)
+        if current["command_id"]!=cmd:
+            raise web.HTTPForbidden(text="Protocol command changed")
+        package=self.package_for(client_id=client,disease_id=guarded["disease_id"],card=guarded,execution_actor="field_suzie")
+        package["expires_at"]=iso(min(datetime.fromisoformat(package["expires_at"]),
+                                      datetime.fromisoformat(current["lease_expires"]),
+                                      datetime.fromisoformat(case["lease_expires"])))
+        package["wake_binding"]={"command_id":cmd,"case_id":cid,"client_id":client,
+                                 "call_id":current["trusted_context"]["wake_protocol_call"]}
+        self.command_bridge.store_signed_package(client_id=client,command_id=cmd,package=package)
+        self.command_bridge.set_execution_state(client_id=client,command_id=cmd,state="SIGNED")
+        return package,None
+
     async def doctor_case_tool(self, request: web.Request) -> web.Response:
         body = await self.doctor_json_body(request)
         try:
@@ -1530,12 +1857,45 @@ class DoctorServer:
                     case_id=case_id,
                     claim_token=claim_token,
                 )
+                from routing_identity import validate_case_route
+                if not validate_case_route(self.v2_ext.runtime.conn,case_id):
+                    raise JournalConflict("ROUTING_REVIEW_REQUIRED: CASE identity inconsistent")
+                scope = {}
+                if self.config.get("wake_transport"):
+                    from wake_job_access import accepted_job
+                    call_id = accepted_job("field", case_id) or accepted_job("red", case_id)
+                    enrolled = self.command_bridge.conn.execute(
+                        "SELECT 1 FROM clients WHERE client_id=?", (case["client_id"],)
+                    ).fetchone()
+                    if not (call_id and enrolled and case.get("dialog_id")=="wake:"+call_id):
+                        raise JournalConflict("requires active Wake assignment and exact enrolled target")
+                    if tool_name=="doctor.action.request":
+                        if not valid_wake_action_args(arguments):
+                            raise JournalConflict("invalid bounded Field action, risk or verify arguments")
+                        self.wake_action_owner(str(case["client_id"]),case_id,call_id)
+                        if self._case_has_active_field_command(case_id):
+                            raise JournalConflict("another Field action is already queued or claimed")
+                        scope["wake_action_call"]=call_id
+                    elif tool_name=="doctor.diagnose" and (arguments.get("execute") is True or (isinstance(arguments.get("evidence"),dict) and arguments["evidence"].get("routing_intent")=="FIELD_EXPERIMENTAL_VALIDATION")):
+                        if not valid_wake_protocol_args(arguments):
+                            raise JournalConflict("invalid protocol diagnosis, risk or confirmation")
+                        self.wake_protocol_owner(str(case["client_id"]),case_id,arguments,call_id)
+                        if arguments["execute"] and self._case_has_active_field_command(case_id):
+                            raise JournalConflict("another treatment command is queued or claimed")
+                        scope["wake_protocol_call"]=call_id
+                    else:
+                        if not valid_wake_read_args(tool_name,arguments):
+                            raise JournalConflict("requires permitted read-only command or signed Field action")
+                        if tool_name == "doctor.diagnose" and arguments["evidence"]["field_case_id"] != case_id:
+                            raise JournalConflict("Field diagnostic Case mismatch")
+                        scope["wake_read_call"] = call_id
                 command = self.command_bridge.enqueue(
                     client_id=str(case["client_id"]),
                     case_id=case_id,
                     tool_name=tool_name,
                     arguments=arguments,
                     trusted_context={
+                        **scope,
                         "source": "doctor_ai",
                         "case_id": case_id,
                         "human_confirmation_verified": False,
@@ -1557,6 +1917,8 @@ class DoctorServer:
                 },
                 status=202,
             )
+        except web.HTTPException:
+            raise
         except Exception as exc:
             if isinstance(exc, CommandBridgeError):
                 raise web.HTTPConflict(text=str(exc))
@@ -1576,6 +1938,7 @@ class DoctorServer:
         client_id = str(client["client_id"])
         try:
             command = self.command_bridge.poll(
+                eligible=self.wake_command_eligible if self.config.get("wake_transport") else None,
                 client_id=client_id,
                 lease_seconds=120,
             )
@@ -1602,6 +1965,23 @@ class DoctorServer:
         if not command_id or not state:
             raise web.HTTPBadRequest(text="command_id and state required")
         try:
+            current=self.command_bridge.get(command_id)
+            if self.config.get("wake_transport") and (current.get("trusted_context") or {}).get("wake_protocol_call"):
+                raise CommandBridgeError("Wake protocol state is derived from signed command result only")
+            if self.config.get("wake_transport") and (current.get("trusted_context") or {}).get("wake_action_call"):
+                if current.get("client_id")!=client_id or current.get("status")!="CLAIMED" or not current.get("signed_package"):
+                    raise CommandBridgeError("Wake action state requires exact claimed signed command")
+                previous=current.get("execution_state")
+                allowed={
+                    "SIGNED":{"EXECUTING","CONNECTION_LOST_EXPECTED"},
+                    "EXECUTING":{"EXECUTED","VERIFIED_FAIL"},
+                    "CONNECTION_LOST_EXPECTED":{"EXECUTED","VERIFY_PENDING","VERIFIED_FAIL"},
+                    "EXECUTED":{"VERIFY_PENDING","VERIFIED_FAIL"},
+                    "VERIFY_PENDING":{"VERIFIED_PASS","VERIFIED_FAIL"},
+                    "VERIFIED_PASS":set(), "VERIFIED_FAIL":set(),
+                }
+                if previous not in allowed or (state!=previous and state not in allowed[previous]):
+                    raise CommandBridgeError("invalid Wake action state transition")
             command = self.command_bridge.set_execution_state(
                 client_id=client_id, command_id=command_id, state=state
             )
@@ -1625,13 +2005,31 @@ class DoctorServer:
             raise web.HTTPBadRequest(text="command_id required")
         try:
             before_command = self.command_bridge.get(command_id)
+            if before_command.get("client_id")!=client_id or before_command.get("status")!="CLAIMED":
+                raise CommandBridgeError("command result requires exact claimed command")
             if str(before_command.get("tool_name") or "") == "doctor.action.request":
                 final_exec_state = "VERIFIED_FAIL"
                 if not error:
                     executions = result.get("execution_results") if isinstance(result, dict) else []
                     if any(isinstance(item,dict) and item.get("verify_performed") is True and item.get("verify_passed") is True for item in (executions or [])):
                         final_exec_state = "VERIFIED_PASS"
+                if self.config.get("wake_transport") and (before_command.get("trusted_context") or {}).get("wake_action_call"):
+                    if final_exec_state=="VERIFIED_PASS" and (not before_command.get("signed_package") or before_command.get("execution_state")!="VERIFIED_PASS"):
+                        raise CommandBridgeError("verified Wake result requires signed package and prior verification state")
+                    if before_command.get("execution_state")=="VERIFIED_PASS" and final_exec_state!="VERIFIED_PASS":
+                        raise CommandBridgeError("conflicting Wake verification result")
                 self.command_bridge.set_execution_state(client_id=client_id, command_id=command_id, state=final_exec_state)
+            if self.config.get("wake_transport") and (before_command.get("trusted_context") or {}).get("wake_protocol_call"):
+                package=before_command.get("signed_package") or {}
+                executions=result.get("execution_results") or []
+                verified=bool(not error and package and len(executions)==1 and isinstance(executions[0],dict)
+                    and executions[0].get("protocol_id")==package.get("protocol_id")
+                    and executions[0].get("result")=="SUCCESS" and executions[0].get("verify_performed") is True
+                    and executions[0].get("verify_passed") is True and executions[0].get("simulated") is False
+                    and any(isinstance(v,dict) and v.get("id")=="wake_original_functional"
+                            and v.get("primitive")=="ha_repair_absent" and v.get("value") is True
+                            for v in (executions[0].get("verify") or [])))
+                self.command_bridge.set_execution_state(client_id=client_id,command_id=command_id,state="VERIFIED_PASS" if verified else "VERIFIED_FAIL")
             command = self.command_bridge.finish(
                 client_id=client_id,
                 command_id=command_id,
@@ -1659,6 +2057,25 @@ class DoctorServer:
             }
         )
 
+    def attest_wake_protocol(self,case_id,outcome,result):
+        rows=self.command_bridge.conn.execute(
+            """SELECT command_id FROM doctor_client_commands WHERE case_id=? AND tool_name='doctor.diagnose'
+               AND json_extract(trusted_context_json,'$.wake_protocol_call') IS NOT NULL
+               AND json_extract(arguments_json,'$.execute')=1 ORDER BY created_at DESC""",(case_id,)).fetchall()
+        if not rows:
+            return result
+        commands=[self.command_bridge.get(r["command_id"]) for r in rows]
+        if any(c["status"] in ("CLAIMED","QUEUED") for c in commands):
+            raise ValueError("Wake protocol command is not terminal")
+        signed=next((c for c in commands if c.get("signed_package")),None)
+        if not signed:
+            return result
+        if str(outcome).upper() in ("SUCCESS","RESOLVED") and (signed.get("execution_state")!="VERIFIED_PASS" or signed.get("status")!="COMPLETED"):
+            raise ValueError("Wake protocol SUCCESS requires signed functional verification")
+        result=dict(result)
+        result["wake_protocol_evidence"]={"command_id":signed["command_id"],"protocol_id":signed["signed_package"].get("protocol_id"),"execution_state":signed.get("execution_state")}
+        return result
+
     async def doctor_case_complete_next(
         self, request: web.Request
     ) -> web.Response:
@@ -1670,6 +2087,11 @@ class DoctorServer:
             case_id = int(request.match_info["case_id"])
             async with self.journal_gate:
                 before = self.journal.get_case(case_id)
+                from routing_identity import validate_case_route
+                if not validate_case_route(self.v2_ext.runtime.conn,case_id):
+                    raise JournalConflict("ROUTING_REVIEW_REQUIRED: CASE identity inconsistent")
+                if self.config.get("wake_transport"):
+                    result_payload=self.attest_wake_protocol(case_id,str(body.get("outcome") or ""),result_payload)
                 result_payload=self.attest_field_one_shot(
                     case_id=case_id, outcome=str(body.get("outcome") or ""), result=result_payload
                 )
@@ -1701,6 +2123,12 @@ class DoctorServer:
                         protocol_id=str(requirement.get("experimental_protocol_id") or ""),
                         report=dict(result_payload["experimental_validation"]),
                     )
+                problem=before.get("problem") or {}
+                if (problem.get("original_functional_criterion") or {}).get("type")=="ha_runtime_function":
+                    result_payload.pop("new_protocol_evidence",None)
+                    v=result_payload.get("experimental_validation") or {}
+                    if v.get("verify_result")=="PASS" or v.get("success") is True:
+                        raise ValueError("FUNCTIONAL_VERIFY_UNAVAILABLE: cannot credit validation without original functional probe")
                 normalized_validation=self.v2_ext.runtime.normalize_field_validation_result(
                     case_id,
                     str(before.get("client_id") or ""),
@@ -1722,7 +2150,7 @@ class DoctorServer:
                 str(body.get("outcome") or ""),
                 result_payload,
             )
-            if result.get("close_dialog") and result.get("dialog_id"):
+            if not self.config.get("wake_transport") and result.get("close_dialog") and result.get("dialog_id"):
                 task = asyncio.create_task(
                     self._close_web_dialog_later(
                         str(result["dialog_id"]),
@@ -1828,6 +2256,8 @@ class DoctorServer:
         except Exception as exc:
             raise web.HTTPBadRequest(text="invalid Ed25519 public key") from exc
 
+        if self.config.get("wake_transport") and self.db.client(client_id) is None:
+            raise web.HTTPForbidden(text="new enrollment requires operator provisioning")
         client = self.db.enroll(
             client_id=client_id,
             public_key_b64=public_key_b64,
@@ -1956,6 +2386,11 @@ class DoctorServer:
     )->dict[str,Any]:
         problem=case.get("problem") if isinstance(case.get("problem"),dict) else {}
         repair=problem.get("active_repair") if isinstance(problem.get("active_repair"),dict) else None
+        original=problem.get("original_functional_criterion") or {}
+        if original.get("type")=="ha_runtime_function" and str(outcome or "").upper() in {"SUCCESS","RESOLVED"}:
+            # The currently commissioned client bridge has no exact automation/snapshot functional probe.
+            # Do not accept unrelated Repair disappearance, generic recovery, or model self-attestation.
+            raise ValueError("FUNCTIONAL_VERIFY_UNAVAILABLE: exact runtime function requires a commissioned, attested probe")
         if not repair:
             return result
         normalized_outcome=str(outcome or "").upper()
@@ -2152,6 +2587,9 @@ class DoctorServer:
 
     def field_action_case_authorized(self, *, client_id: str, case_id: int) -> dict[str, Any]:
         case = self.journal.get_case(int(case_id))
+        from routing_identity import validate_case_route
+        if not validate_case_route(self.v2_ext.runtime.conn,case_id):
+            raise web.HTTPConflict(text="ROUTING_REVIEW_REQUIRED: CASE identity inconsistent")
         if str(case.get("client_id") or "") != str(client_id):
             raise web.HTTPForbidden(text="Field Case belongs to another client")
         if str(case.get("state") or "") not in {"CLAIMED", "TREATING", "VERIFYING"}:
@@ -2208,6 +2646,23 @@ class DoctorServer:
         package=command.get("signed_package") if isinstance(command.get("signed_package"),dict) else {}
         if not package: raise web.HTTPConflict(text="Field action has no stored signed package")
         package=dict(package)
+        if self.config.get("wake_transport"):
+            ctx=command.get("trusted_context") or {}
+            call=ctx.get("wake_action_call")
+            binding=package.get("field_binding") or {}
+            if not call or ctx.get("source")!="doctor_ai" or ctx.get("case_id")!=case_id:
+                raise web.HTTPForbidden(text="Field resume has no trusted Wake command binding")
+            if (package.get("client_id")!=client_id or package.get("execution_actor")!="field_suzie"
+                or package.get("protocol_status")!="FIELD_ONE_SHOT" or binding.get("client_id")!=client_id
+                or binding.get("command_id")!=command_id or binding.get("field_case_id")!=case_id):
+                raise web.HTTPForbidden(text="Field resume signed package binding mismatch")
+            # After an already executed action, verification can outlive the Wake lease.
+            # Return no treatment, rollback, or checkpoint, even if a client misuses the package.
+            card=dict(package.get("card") or {})
+            if not card.get("diagnostics") or not (card.get("verify") or {}).get("rerun_diagnostics"):
+                raise web.HTTPForbidden(text="Field resume has no functional verification")
+            card.update(treatment=[],rollback=[],fallback=[],checkpoint={"required":False})
+            package["card"]=card
         now=utcnow(); ttl=int(self.config["execution_package_ttl_seconds"])
         package["issued_at"]=iso(now); package["expires_at"]=iso(now+timedelta(seconds=ttl))
         self.command_bridge.set_execution_state(client_id=client_id,command_id=command_id,state="VERIFY_PENDING")
@@ -2239,8 +2694,21 @@ class DoctorServer:
             or str(command.get("status") or "") != "CLAIMED"
         ):
             raise web.HTTPForbidden(text="Field action command binding mismatch")
-        if str(command.get("execution_state") or "REQUESTED") not in {"", "REQUESTED"}:
+        if str(command.get("execution_state") or "REQUESTED") not in {"", "REQUESTED"} or command.get("signed_package"):
             raise web.HTTPConflict(text="Field action command was already signed/executed")
+        if self.config.get("wake_transport"):
+            ctx=command.get("trusted_context") or {}
+            call=ctx.get("wake_action_call")
+            if not call or ctx.get("source")!="doctor_ai" or ctx.get("case_id")!=case_id:
+                raise web.HTTPForbidden(text="Field action has no trusted Wake command binding")
+            self.wake_action_owner(client_id,case_id,call)
+            try:
+                if datetime.fromisoformat(command["lease_expires"])<=utcnow():
+                    raise ValueError("expired")
+            except (TypeError,ValueError,KeyError):
+                raise web.HTTPForbidden(text="Field action command lease expired")
+            if not wake_action_payload_matches(body,command.get("arguments")):
+                raise web.HTTPForbidden(text="Field action payload differs from claimed Wake command")
 
         action = body.get("action") if isinstance(body.get("action"), dict) else {}
         exact_target = body.get("exact_target") if isinstance(body.get("exact_target"), dict) else {}
@@ -2420,12 +2888,55 @@ class DoctorServer:
         self.db.event("field_action_request",client_id,{"case_id":case_id,"command_id":command_id,"action_name":action_name,"primitive":primitive,"exact_target":safe_structured(exact_target),"policy":safe_structured(policy),"result":payload["result"]})
         return self.signed(payload)
 
+    def wake_field_read_authorized(self, body, client_id):
+        from wake_job_access import accepted_job
+        cid=body.get("field_case_id")
+        if not valid_wake_read_args("doctor.diagnose", {"evidence":body,"execute":False}):
+            raise web.HTTPForbidden(text="invalid read-only Field diagnosis")
+        call_id=accepted_job("field",cid) or accepted_job("red",cid)
+        case=self.field_action_case_authorized(client_id=client_id,case_id=cid)
+        if not call_id or case.get("dialog_id") != "wake:"+call_id:
+            raise web.HTTPForbidden(text="Field diagnosis requires current Wake ownership")
+        try:
+            valid_lease=datetime.fromisoformat(case["lease_expires"])>utcnow()
+        except (TypeError,ValueError,KeyError):
+            valid_lease=False
+        if not valid_lease:
+            raise web.HTTPForbidden(text="Field diagnosis claim expired")
+        rows=self.command_bridge.conn.execute(
+            "SELECT * FROM doctor_client_commands WHERE client_id=? AND case_id=? AND tool_name='doctor.diagnose' AND status='CLAIMED'",
+            (client_id,cid)).fetchall()
+        if len(rows)!=1:
+            raise web.HTTPForbidden(text="Field diagnosis requires one claimed read command")
+        row=rows[0]
+        args=json.loads(row["arguments_json"])
+        if (not valid_wake_read_args("doctor.diagnose",args)
+            or json.loads(row["trusted_context_json"]).get("wake_read_call")!=call_id
+            or canonical_json(args["evidence"])!=canonical_json(body)):
+            raise web.HTTPForbidden(text="Field diagnosis differs from claimed read command")
+        return True
+
     async def diagnose(self, request: web.Request) -> web.Response:
         body, client = await self.authenticated_body(request)
         client_id = str(client["client_id"])
         license_state = self.db.license_state(client)
         routing_intent = clean_text(body.get("routing_intent"), 80)
         experimental_id = clean_text(body.get("experimental_protocol_id"), 180)
+        wake_observation_only = bool(self.config.get("wake_transport"))
+        wake_protocol_command=None
+        if wake_observation_only and routing_intent in ("FIELD_CASE_DIAGNOSTIC","FIELD_EXPERIMENTAL_VALIDATION"):
+            if routing_intent=="FIELD_CASE_DIAGNOSTIC":
+                try:
+                    self.wake_field_read_authorized(body,client_id)
+                except web.HTTPForbidden:
+                    wake_protocol_command=self.wake_protocol_authorized(body,client_id)
+            else:
+                wake_protocol_command=self.wake_protocol_authorized(body,client_id)
+        elif wake_observation_only:
+            if (routing_intent not in {"FAMILY_DOCTOR_PROTOCOL_OR_PATIENT_JOURNAL", "PATIENT_JOURNAL_HOUSE_REVIEW"}
+                or experimental_id or body.get("field_case_id")
+                or body.get("field_action") or body.get("execute") is True):
+                raise web.HTTPForbidden(text="Wake mode permits patient observations only")
 
         # Experimental Field validation is an exact-Case route and must be handled
         # before normal published-Disease matching. An Experimental candidate may
@@ -2549,6 +3060,15 @@ class DoctorServer:
                         )
                 elif not bool(license_state["active"]):
                     payload["result"] = "EXPERIMENTAL_PROTOCOL_LICENSE_BLOCKED"
+                elif wake_observation_only:
+                    package,reason=self.wake_issue_protocol(wake_protocol_command,card,body,experimental=True)
+                    if package:
+                        payload["execution_packages"]=[package]
+                        payload["result"]="EXPERIMENTAL_PROTOCOL_AVAILABLE"
+                    else:
+                        payload["result"]="EXPERIMENTAL_PROTOCOL_NOT_EXECUTABLE"
+                        payload["experimental_protocol"]["blocker"]=reason
+                        payload["message"]=reason
                 else:
                     payload["execution_packages"] = [self.package_for(
                         client_id=client_id,
@@ -2694,7 +3214,19 @@ class DoctorServer:
                 if str((card.get("protocol") or {}).get("status") or "").upper()
                 in {"ACTIVE", "APPROVED_ACTIVE"}
             ]
-        if license_state["active"] and confirmed and eligible_cards:
+        if wake_observation_only and wake_protocol_command and license_state["active"] and confirmed and eligible_cards:
+            active=[card for card in eligible_cards if (card.get("protocol") or {}).get("status") in ("ACTIVE","APPROVED_ACTIVE")]
+            # Ambiguous active choices are not executed as a batch.
+            if len(active)==1:
+                package,reason=self.wake_issue_protocol(wake_protocol_command,active[0],body)
+                if package:
+                    payload["execution_packages"]=[package]
+                    payload["result"]="PROTOCOL_AVAILABLE"
+                else:
+                    payload["message"]=reason
+            else:
+                payload["message"]="requires exactly one eligible active protocol"
+        elif license_state["active"] and confirmed and eligible_cards and not wake_observation_only:
             payload["execution_packages"] = [
                 self.package_for(
                     client_id=client_id,
@@ -2707,6 +3239,8 @@ class DoctorServer:
             payload["result"] = "PROTOCOL_AVAILABLE"
             if v2_route:
                 payload["routing"] = "FAMILY_DOCTOR"
+        elif wake_observation_only and cards and confirmed:
+            payload["message"] = "Wake mode: observation forwarded for review; no executable package issued."
         elif cards and not confirmed:
             payload["message"] = (
                 "A protocol exists, but the Disease is not yet confirmed. "
@@ -2741,6 +3275,13 @@ class DoctorServer:
             payload["result"] = "PATIENT_JOURNAL_HOUSE"
             payload["patient_journal"] = journal
             self.db.event("doctor_v2_patient_journal", client_id, journal)
+            return self.signed(payload)
+
+        if wake_observation_only and field_case_route:
+            payload["field_case_id"]=field_case_id
+            if not wake_protocol_command:
+                payload["message"]="Wake mode: read-only diagnosis; treatment packages are disabled."
+            self.db.event("field_case_diagnosis_readonly",client_id,{"case_id":field_case_id,"disease_id":disease_id})
             return self.signed(payload)
 
         suzie_review_required = bool(body.get("suzie_review_required", False))
@@ -2784,6 +3325,11 @@ class DoctorServer:
     async def repair_reconcile(self, request: web.Request) -> web.Response:
         body, client = await self.authenticated_body(request)
         client_id = str(client["client_id"])
+        if self.config.get("wake_transport"):
+            supplied = body.get("repairs")
+            if (not isinstance(supplied, list) or len(supplied)>200 or
+                any(not isinstance(item, dict) or not item.get("domain") or not item.get("issue_id") for item in supplied)):
+                raise web.HTTPBadRequest(text="complete repair inventory required")
         repairs = body.get("repairs") if isinstance(body.get("repairs"), list) else []
         capabilities = sorted({str(x) for x in (body.get("field_action_capabilities") or []) if str(x)})
         active_keys=set()
@@ -2876,7 +3422,7 @@ class DoctorServer:
             await self.v2_ext._finish_assignment("FIELD_SUZIE",f"case:{case_id}")
             retired.append({"case_id":case_id,"fingerprint":str(row["fingerprint"] or "")})
             dialog_id=str(retired_case.get("dialog_id") or "")
-            if dialog_id:
+            if dialog_id and not self.config.get("wake_transport"):
                 self._spawn(self._close_web_dialog_later(dialog_id,1.0),f"retire_repair_case_{case_id}")
 
         self.db.event("repair_reconcile",client_id,{"active":len(active_keys),"routed":len(routed),"resolved":len(resolved),"retired":len(retired)})
@@ -2926,10 +3472,14 @@ class DoctorServer:
 
     async def on_startup(self, app: web.Application) -> None:
         self._http = ClientSession(timeout=ClientTimeout(total=20))
+        # Knowledge indexing is independent of browser transport.
         app["knowledge_watch_task"] = asyncio.create_task(
             self.knowledge_watch_loop(),
             name="knowledge_watch",
         )
+        if self.config.get("wake_transport"):
+            app["wake_recovery_task"] = asyncio.create_task(self.wake_recovery_loop(), name="wake_recovery")
+            return
         app["doctor_dispatch_task"] = asyncio.create_task(
             self.doctor_dispatch_loop(),
             name="doctor_dispatch",
@@ -2942,6 +3492,7 @@ class DoctorServer:
     async def on_cleanup(self, app: web.Application) -> None:
         tasks = [
             app.get("knowledge_watch_task"),
+            app.get("wake_recovery_task"),
             app.get("doctor_dispatch_task"),
             app.get("doctor_v2_task"),
             *list(self._dispatch_tasks),
@@ -2959,7 +3510,51 @@ class DoctorServer:
         await self.v2_ext.close()
 
     def build_app(self) -> web.Application:
-        app = web.Application(client_max_size=MAX_BODY)
+        @web.middleware
+        async def wake_gate(request, handler):
+            if request.method == "GET":
+                return await handler(request)
+            if request.path == "/v1/doctor/knowledge/search":
+                return await handler(request)
+            if request.method == "POST" and request.path in {"/v1/enroll", "/v1/license", "/v1/repair-reconcile", "/v1/customer-feed", "/v1/diagnose", "/v1/field-action", "/v1/field-action-resume", "/v1/client/commands/poll", "/v1/client/commands/state", "/v1/client/commands/result"}:
+                return await handler(request)
+            field_match=re.fullmatch(r"/v1/doctor/case/([0-9]+)/(claim|heartbeat|stage|complete-next|tool)",request.path)
+            if field_match and request.method=="POST":
+                await self.require_doctor_operator(request)
+                from wake_job_access import accepted_job
+                case_id=int(field_match[1])
+                call_id=accepted_job('field',case_id) or accepted_job('red',case_id)
+                if call_id:
+                    if field_match[2]=="claim":
+                        async with self.journal_gate:
+                            self.assign_wake_case(case_id,call_id)
+                    return await handler(request)
+            match=re.fullmatch(r"/internal/(house|wilson)/jobs/([0-9]+)/(decision|complete)",request.path)
+            if request.method == "POST" and match:
+                await self.require_doctor_operator(request)
+                role,raw_id,action=match.groups()
+                if (role,action) in {("house","decision"),("wilson","complete")}:
+                    from wake_job_access import accepted_job
+                    job_id=int(raw_id)
+                    call_id=accepted_job(role,job_id)
+                    runtime=self.v2_ext.runtime
+                    if role=="wilson":
+                        # A terminal replay cannot mutate knowledge; handler verifies exact receipt hash.
+                        current=runtime.wilson_get(job_id)
+                        if current and current.get("status") in ("DONE","FAILED"):
+                            return await handler(request)
+                    if call_id:
+                        if role=="house":
+                            runtime.claim_house(job_id,"wake:"+call_id)
+                        else:
+                            body=await self.doctor_json_body(request)
+                            result=body.get("result")
+                            if not (isinstance(result,dict) and result.get("_wilson_control")=="PREFLIGHT"):
+                                runtime.claim_wilson(job_id)
+                        return await handler(request)
+            raise web.HTTPServiceUnavailable(text="No active Wake assignment for this operation")
+        gates=[wake_gate] if self.config.get("wake_transport") else []
+        app = web.Application(client_max_size=MAX_BODY, middlewares=gates)
         app.router.add_get("/health", self.health)
         app.router.add_get("/v1/server-key", self.server_key)
         app.router.add_post("/v1/enroll", self.enroll)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,10 +16,10 @@ ROLE_SLOTS = (
     ("wilson-1", "WILSON", 1),
 )
 
-HOUSE_PROJECT_ID = "g-p-6ab184e457cc819182e5230e09fdfc18"
-HOUSE_PROJECT_URL = "https://chatgpt.com/g/g-p-6ab184e457cc819182e5230e09fdfc18-doktor-khaus"
-WILSON_PROJECT_ID = "g-p-6ab1850655508191afad64d3cc104b3a"
-WILSON_PROJECT_URL = "https://chatgpt.com/g/g-p-6ab1850655508191afad64d3cc104b3a-doktor-vilson"
+HOUSE_PROJECT_ID = os.environ.get("SUZIE_DOCTOR_HOUSE_PROJECT_ID", "UNCONFIGURED_HOUSE")
+HOUSE_PROJECT_URL = os.environ.get("SUZIE_DOCTOR_HOUSE_PROJECT_URL", "")
+WILSON_PROJECT_ID = os.environ.get("SUZIE_DOCTOR_WILSON_PROJECT_ID", "UNCONFIGURED_WILSON")
+WILSON_PROJECT_URL = os.environ.get("SUZIE_DOCTOR_WILSON_PROJECT_URL", "")
 
 PROTOCOL_SUSPENSION_BLOCKER_CLASSES = frozenset({
     "AWAITING_PROTOCOL_REVIEW",
@@ -146,18 +147,23 @@ class DoctorV2Store:
         patient_id = str(patient_id).strip()
         if not patient_id:
             raise DoctorV2StateError("patient_id required")
-        payload = self._json(state or {})
+        incoming = dict(state or {})
         with self.conn:
             row = self.conn.execute(
-                "SELECT card_version FROM doctor_v2_patient_cards WHERE patient_id=?",
+                "SELECT card_version,state_json FROM doctor_v2_patient_cards WHERE patient_id=?",
                 (patient_id,),
             ).fetchone()
             if row is None:
                 self.conn.execute(
                     "INSERT INTO doctor_v2_patient_cards(patient_id,state_json) VALUES(?,?)",
-                    (patient_id, payload),
+                    (patient_id, self._json(incoming)),
                 )
                 return 1
+            prior = json.loads(row["state_json"] or "{}")
+            if not isinstance(prior,dict):
+                raise DoctorV2StateError("invalid existing patient card")
+            merged = {**prior, **incoming}
+            payload = self._json(merged)
             version = int(row["card_version"]) + 1
             self.conn.execute(
                 """

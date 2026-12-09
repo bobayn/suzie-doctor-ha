@@ -8,17 +8,26 @@ from typing import Any
 from doctor_v2_store import DoctorV2Store
 from protocol_factory import build_card as build_generated_protocol_card
 from knowledge_library import DoctorKnowledgeLibrary
+import wilson_contract as wc
 
 MASTER_KB_PATH = Path("/var/lib/suzie-doctor-server/knowledge/forum_knowledge_base.json")
 TERMINAL_CASE_STATES = {"RESOLVED","FAILED","HUMAN_REQUIRED","CANCELLED"}
 
+from routing_identity import anchor, canonical_key
+
 class DoctorV2Runtime:
-    def __init__(self, db_path: str|Path, schema_path: str|Path) -> None:
+    def __init__(self, db_path: str|Path, schema_path: str|Path, *, reuse_index=False) -> None:
         self.db_path=Path(db_path)
         self.store=DoctorV2Store(self.db_path, schema_path)
         self.store.install_schema()
         self.knowledge_library=DoctorKnowledgeLibrary(self.store.conn, MASTER_KB_PATH.parent)
         self.knowledge_library_error=""
+        if reuse_index:
+            count=self.conn.execute("SELECT count(*) FROM doctor_knowledge_items").fetchone()[0]
+            if not count:
+                raise RuntimeError("Expected existing Doctor knowledge index")
+            self.knowledge_library_status={"ok": True, "existing_items": count}
+            return
         try:
             self.knowledge_library_status=self.knowledge_library.rebuild()
         except Exception as exc:
@@ -78,7 +87,14 @@ class DoctorV2Runtime:
 
     def snapshot(self) -> dict[str,Any]:
         c=self.conn
+        try:
+            from knowledge_audit import audit
+            science=audit(c,MASTER_KB_PATH.parent)
+            audit_summary={k:science[k] for k in ("status","counts","critical","note")}
+        except Exception as exc:
+            audit_summary={"status":"CRITICAL","critical":[{"kind":"SCIENCE_AUDIT_UNAVAILABLE","detail":type(exc).__name__}]}
         return {
+            "knowledge_audit":audit_summary,
             "architecture_version": dict(c.execute("select key,value from doctor_v2_meta")).get("architecture_version"),
             "role_slots": {r[0]:r[1] for r in c.execute("select role,count(*) from doctor_v2_role_slots group by role")},
             "busy_slots": {r[0]:r[1] for r in c.execute("select role,count(*) from doctor_v2_role_slots where state='BUSY' group by role")},
@@ -160,7 +176,8 @@ class DoctorV2Runtime:
             except sqlite3.OperationalError:
                 case=None
             if case and str(case["state"]) not in terminal:
-                return {"case_id":int(case["case_id"]),"state":str(case["state"]),"source":"resolution"}
+                exact=self.active_case_for_problem(patient_id,fingerprint)
+                if exact and exact["case_id"]==int(case["case_id"]): return exact
         try:
             case=self.conn.execute(
                 """select c.case_id,c.state
@@ -177,7 +194,8 @@ class DoctorV2Runtime:
         except sqlite3.OperationalError:
             case=None
         if case:
-            return {"case_id":int(case["case_id"]),"state":str(case["state"]),"source":"field_queue"}
+            exact=self.active_case_for_problem(patient_id,fingerprint)
+            if exact and exact["case_id"]==int(case["case_id"]): return exact
         return None
 
     def resolve_active_repair_context(
@@ -236,6 +254,17 @@ class DoctorV2Runtime:
         evidence["problem_key"]=canonical_fp
         return {"fingerprint":canonical_fp,"resolution":resolution,"evidence":evidence}
 
+    def active_case_for_problem(self,patient_id,key,experimental_id=None):
+        if not key: return None
+        for row in self.conn.execute("select case_id,state,problem_json from doctor_cases where client_id=? and state not in ('RESOLVED','HUMAN_REQUIRED','FAILED','CANCELLED') order by case_id desc",(patient_id,)):
+            p=self._loads(row["problem_json"])
+            if (p.get("canonical_problem_key") or p.get("problem_key"))==key:
+                # Old mismatched cases are never valid merge targets.
+                e=self.conn.execute("select fingerprint from doctor_v2_patient_events where event_id=? and patient_id=?",(p.get("trigger_event_id"),patient_id)).fetchone()
+                if e and str(e[0])==str(p.get("problem_key")):
+                    return {"case_id":int(row["case_id"]),"state":row["state"]}
+        return None
+
     def active_field_case_for_house(self, job_id:int, resolution_fingerprint:str|None=None) -> dict[str,Any]|None:
         row=self.conn.execute(
             """select e.patient_id,e.fingerprint
@@ -268,21 +297,9 @@ class DoctorV2Runtime:
         if not row or not row["fingerprint"]:return
         payload=self._loads(row["payload_json"])
         resolution_fp=str(result.get("resolution_fingerprint") or row["fingerprint"] or "")
-        if resolution_fp != str(row["fingerprint"]):
-            existing=self._resolution(str(row["patient_id"]),resolution_fp)
-            if not existing or str(existing.get("state") or "")=="RESOLVED":
-                return
-            info={
-                "fingerprint":resolution_fp,
-                "problem_key":str(existing.get("problem_key") or resolution_fp),
-                "domain":str(existing.get("domain") or ""),
-                "issue_id":str(existing.get("issue_id") or ""),
-                "capabilities_hash":str(existing.get("capabilities_hash") or ""),
-                "material_hash":str(existing.get("material_hash") or ""),
-            }
-        else:
-            info=self._repair_resolution_info(payload,resolution_fp)
-            if not info:return
+        if resolution_fp != str(row["fingerprint"]): return
+        info=self._repair_resolution_info(payload,resolution_fp)
+        if not info:return
         decision=str(result.get("decision") or "")
         state="DISPATCHED" if decision=="DISPATCH_SUZIE" else ("WAITING_HUMAN" if decision=="HUMAN_ACTION_REQUIRED" else "OPEN")
         human=result.get("human_requirement") if isinstance(result.get("human_requirement"),dict) else {}
@@ -659,7 +676,7 @@ class DoctorV2Runtime:
         found:set[str]=set()
         if isinstance(value,dict):
             for key,item in value.items():
-                if str(key) in {"disease_id","confirmed_disease_id","candidate_disease_id"} and item:
+                if str(key) in {"disease_id","confirmed_disease_id","candidate_disease_id","active_disease_id"} and item:
                     found.add(str(item))
                 found.update(DoctorV2Runtime._collect_disease_ids(item))
         elif isinstance(value,list):
@@ -691,7 +708,7 @@ class DoctorV2Runtime:
             ).fetchone()
             if row:
                 trigger_payload=self._loads(row[0])
-        anchor_context={"state":current_state,"trigger_event":trigger_payload}
+        anchor_context=anchor(trigger_payload) if trigger_event_id is not None else {}
         anchor_disease_ids=self._collect_disease_ids(anchor_context)
         anchor_text=self._experimental_text(anchor_context)
         anchor_tokens=self._experimental_tokens(anchor_context)
@@ -740,7 +757,7 @@ class DoctorV2Runtime:
                 "component":candidate.get("component"),
             }
             candidate_tokens=self._experimental_tokens(candidate_scope)
-            overlap=anchor_tokens & candidate_tokens
+            overlap=(anchor_tokens & candidate_tokens)-{"home","assistant","homeassistant","system","active","current","after","before","state","failed","failure","integration","available","service","server","device","network","repair","warning","status","check","exact","required","restart","reload","timeout","timed","seconds","verify","confirmed","matching","functional"}
             if overlap:
                 points=min(36,len(overlap)*4)
                 anchor_score+=points
@@ -784,6 +801,43 @@ class DoctorV2Runtime:
         matched.sort(key=lambda x:(int(x["match_score"]),-int(x["verified_successes"])),reverse=True)
         return matched[:max(1,min(20,int(limit)))]
 
+    def house_knowledge_context(self,job:dict[str,Any])->dict[str,Any]:
+        # Retrieval is read-only and based on CURRENT evidence. Recent history alone
+        # must not create a treatment target. No automatic diagnosis or dispatch.
+        card=job.get("patient_card") or {}
+        state=card.get("state") or {}
+        trigger={}
+        if job.get("trigger_event_id") is not None:
+            row=self.conn.execute("SELECT payload_json FROM doctor_v2_patient_events WHERE event_id=? AND patient_id=?",
+                (int(job["trigger_event_id"]),str(job["patient_id"]))).fetchone()
+            if row:trigger=self._loads(row[0]) or {}
+        fields=("symptoms","fingerprints","versions","environment","evidence","current_evidence",
+                "attempted_actions","failed_actions","problem_key","component","disease_id",
+                "confirmed_disease_id","active_disease_id")
+        current={k:v for k,v in state.items() if k in fields and v is not None} if isinstance(state,dict) else {}
+        observed={k:v for k,v in trigger.items() if k in fields and v is not None} if isinstance(trigger,dict) else {}
+        current={}
+        observed=anchor(observed)
+        anchor_context=observed
+        ids=sorted(self._collect_disease_ids(anchor_context))
+        component=observed.get("component") or current.get("component")
+        tokens=self._experimental_tokens({k:v for x in (current,observed) for k,v in x.items() if k not in ("component","disease_id","confirmed_disease_id","active_disease_id")})
+        if not ids and not tokens:
+            return {"ok":True,"status":"NO_CURRENT_DIAGNOSTIC_ANCHOR","usage":"No disease or current symptom; knowledge is available when needed. Do not manufacture a disease."}
+        ctx={"disease_ids":ids,"component":component,"current_evidence":anchor_context}
+        result=self.knowledge_search(ctx,3)
+        if not result.get("ok"):return result
+        from knowledge_library import GROUPS
+        groups={}
+        for key in GROUPS.values():
+            matches=[]
+            for item in result.get(key,[]):
+                if item.get("match_class")=="DISEASE_LINK" or any(x.startswith("token_overlap:") and int(x.split(":")[1])>=2 for x in item.get("why_matched",[])):
+                    matches.append(item)
+            groups[key]=matches
+        return {"ok":True,"status":"AVAILABLE","usage":"Evidence only; independently confirm diagnosis and applicability. No treatment authorization. A discovery hint is not a confirmed Disease.",
+                "query":result.get("query"),**groups}
+
     def house_get(self, job_id:int) -> dict[str,Any]|None:
         r=self.conn.execute("select * from doctor_v2_house_jobs where house_job_id=?",(int(job_id),)).fetchone()
         if not r: return None
@@ -791,7 +845,11 @@ class DoctorV2Runtime:
         card=self.conn.execute("select * from doctor_v2_patient_cards where patient_id=?",(d["patient_id"],)).fetchone()
         d["patient_card"]=dict(card) if card else None
         if d["patient_card"]: d["patient_card"]["state"]=self._loads(d["patient_card"].pop("state_json",None))
+        event=self.conn.execute("select * from doctor_v2_patient_events where event_id=? and patient_id=?",(d["trigger_event_id"],d["patient_id"])).fetchone()
+        d["trigger_event"]=dict(event) if event else None
+        if event: d["trigger_event"]["payload"]=self._loads(d["trigger_event"].pop("payload_json"))
         d["experimental_protocol_candidates"]=self.experimental_candidates_for_patient(str(d["patient_id"]),int(d["trigger_event_id"]) if d.get("trigger_event_id") is not None else None)
+        d["knowledge_context"]=self.house_knowledge_context(d)
         d["recent_events"]=[]
         for e in self.conn.execute("select * from doctor_v2_patient_events where patient_id=? order by event_id desc limit 30",(d["patient_id"],)):
             x=dict(e); x["payload"]=self._loads(x.pop("payload_json",None)); d["recent_events"].append(x)
@@ -967,7 +1025,15 @@ class DoctorV2Runtime:
     def wilson_get(self, job_id:int)->dict[str,Any]|None:
         r=self.conn.execute("select * from doctor_v2_wilson_jobs where wilson_job_id=?",(int(job_id),)).fetchone()
         if not r:return None
-        d=dict(r); d["batch"]=self._loads(d.pop("batch_json",None)); d["result"]=self._loads(d.pop("result_json",None)); return d
+        d=dict(r); d["batch"]=self._loads(d.pop("batch_json",None)); d["result"]=self._loads(d.pop("result_json",None))
+        d["result_contract"]=wc.contract(d["mode"],int(d["batch"].get("knowledge_loop_contract_version") or 1))
+        receipt=self.conn.execute("SELECT receipt_json FROM doctor_wilson_commit_receipts WHERE wilson_job_id=?",(int(job_id),)).fetchone()
+        if receipt:d["durable_receipt"]=self._loads(receipt[0])
+        draft=self.conn.execute("SELECT * FROM doctor_wilson_submission_drafts WHERE wilson_job_id=? ORDER BY updated_at DESC,draft_id DESC LIMIT 1",(int(job_id),)).fetchone()
+        if draft:
+            d["latest_draft"]=dict(draft)
+            d["latest_draft"]["result"]=self._loads(d["latest_draft"].pop("result_json"))
+        return d
 
     @staticmethod
     def _wilson_candidate_required_fields(item:dict[str,Any])->list[str]:
@@ -1065,9 +1131,12 @@ class DoctorV2Runtime:
             if mode=="NIGHTLY_RESEARCH" and origin!="EXTERNAL_WILSON":
                 raise RuntimeError("nightly research candidate origin must be EXTERNAL_WILSON")
             if origin=="EXTERNAL_WILSON":
-                evidence=[x for x in (item.get("external_evidence") or []) if isinstance(x,dict)]
-                if not evidence or not any(str(x.get("url") or "").startswith(("https://","http://")) for x in evidence):
-                    raise RuntimeError("external Experimental candidate requires external_evidence URL")
+                evidence=item.get("external_evidence")
+                path=f"result.protocol_candidates[{candidates.index(item)}].external_evidence"
+                if not isinstance(evidence,list) or not evidence:
+                    wc.fail(path,"non-empty array of URL objects required")
+                for i,x in enumerate(evidence):
+                    wc.check(x,wc.EVIDENCE,f"{path}[{i}]")
 
         for action in [x for x in (result.get("candidate_actions") or []) if isinstance(x,dict)]:
             op=str(action.get("action") or "").upper().strip()
@@ -1181,14 +1250,129 @@ class DoctorV2Runtime:
                     elif not str(review.get("rejection_reason") or "").strip():
                         raise RuntimeError(f"Case {cid} rejected protocol evidence requires rejection_reason")
 
-    def wilson_complete(self, job_id:int, result:dict[str,Any], output_cursor:str|None=None, *, failed:bool=False)->dict[str,Any]:
+    def _wilson_draft(self, job_id, digest, result, output_cursor, failed, state, error=None):
+        with self.conn:
+            self.conn.execute("""INSERT INTO doctor_wilson_submission_drafts
+                (wilson_job_id,submission_sha256,result_json,requested_cursor,failed,state,error,updated_at)
+                VALUES(?,?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(wilson_job_id,submission_sha256)
+                DO UPDATE SET state=excluded.state,error=excluded.error,updated_at=excluded.updated_at""",
+                (int(job_id),digest,self._j(result),output_cursor,int(failed),state,error))
+        return int(self.conn.execute("SELECT draft_id FROM doctor_wilson_submission_drafts WHERE wilson_job_id=? AND submission_sha256=?",(int(job_id),digest)).fetchone()[0])
+
+    def _wilson_cursor(self, job, output_cursor, failed):
+        if failed:return None
+        batch=job["batch"]
+        expected=(str(batch["cursor_to"]) if batch.get("cursor_to") is not None else None) if job["mode"]=="HOURLY_REVIEW" else str(batch.get("research_date") or job.get("input_cursor") or "") or None
+        if output_cursor and output_cursor!=expected:wc.fail("output_cursor",f"server-owned cursor must be {expected!r}")
+        return expected
+
+    def _wilson_prepare(self, job, result):
+        from routing_identity import quarantine_ids
+        batch=job["batch"]
+        ids={int(x["case_id"]) for x in batch.get("case_reports",[]) if isinstance(x,dict) and x.get("case_id") is not None}
+        if batch.get("case_id") is not None:ids.add(int(batch["case_id"]))
+        if ids & quarantine_ids(self.conn):
+            wc.fail("job_id","ROUTING_REVIEW_REQUIRED: quarantined clinical evidence requires separate review")
+        result=wc.validate(job["mode"],batch,result)
+        # Validate candidate revisions through the same candidate compiler/validator.
+        replacements=[a["replacement_candidate"] for a in result.get("candidate_actions",[]) if a.get("action")=="REVISE"]
+        combined={**result,"protocol_candidates":list(result.get("protocol_candidates",[]))+replacements}
+        try:
+            self._validate_wilson_knowledge_contract(mode=job["mode"],batch=job["batch"],result=combined)
+        except wc.ContractError:raise
+        except RuntimeError as exc:
+            detail=str(exc);path="result"
+            for i,review in enumerate(result.get("incident_reviews",[])):
+                if "incident_review "+review["incident_key"] in detail:
+                    path=f"result.incident_reviews[{i}]"
+                    for k in ("master_incident_id","source_urls","ingest_result","treatment_outcome","applicability","library_update_keys","protocol_id","disposition","rejection_class"):
+                        if k in detail:path+="."+k;break
+                    break
+            if path=="result":
+                for i,review in enumerate(result.get("case_reviews",[])):
+                    if "Case "+str(review["case_id"]) in detail or "case_review "+str(review["case_id"]) in detail:
+                        path=f"result.case_reviews[{i}]";break
+            raise wc.ContractError(path,detail) from exc
+        # Protect existing credited treatment semantics and stable update keys.
+        for i,p in enumerate(result.get("protocol_candidates",[])):
+            existing=self.store.protocol_candidate(p["protocol_id"])
+            if not existing:
+                for other in self.conn.execute("SELECT protocol_id,candidate_json FROM doctor_v2_protocol_candidates WHERE disease_id=?",(p["disease_id"],)):
+                    old=self._loads(other["candidate_json"])
+                    if isinstance(old,dict) and all(old.get(k)==p.get(k) for k in ("action","checks","verify","symptoms")):
+                        wc.fail(f"result.protocol_candidates[{i}].protocol_id","duplicate treatment; use existing "+other["protocol_id"])
+            if existing:
+                if existing.get("state")=="APPROVED_ACTIVE" or existing.get("origin")=="LEGACY":
+                    wc.fail(f"result.protocol_candidates[{i}].protocol_id","published/legacy candidate cannot be overwritten")
+                old=existing.get("candidate") or {}
+                positive=self.conn.execute("SELECT 1 FROM doctor_v2_protocol_validation_episodes WHERE protocol_id=? AND success=1 AND verified=1 LIMIT 1",(p["protocol_id"],)).fetchone()
+                if positive and any(old.get(k)!=p.get(k) for k in ("disease_id","action","checks","verify","symptoms","risk","automation_class","disease")):
+                    wc.fail(f"result.protocol_candidates[{i}]","credited treatment change requires REVISE with a new protocol_id")
+        for i,a in enumerate(result.get("candidate_actions",[])):
+            if not self.store.protocol_candidate(a["protocol_id"]):wc.fail(f"result.candidate_actions[{i}].protocol_id","unknown candidate")
+            if a["action"]=="REVISE" and self.store.protocol_candidate(a["replacement_candidate"]["protocol_id"]):
+                wc.fail(f"result.candidate_actions[{i}].replacement_candidate.protocol_id","replacement already exists")
+        for i,v in enumerate(result.get("validations",[])):
+            if not self.store.protocol_candidate(v["protocol_id"]):wc.fail(f"result.validations[{i}].protocol_id","unknown candidate")
+        for i,u in enumerate(result.get("library_updates",[])):
+            row=self.conn.execute("SELECT payload_json,provenance_json,knowledge_type,title,source_scope,disease_id,component FROM doctor_wilson_knowledge_updates WHERE update_key=? AND wilson_job_id<>? ORDER BY wilson_job_id DESC LIMIT 1",(u["update_key"],job["wilson_job_id"])).fetchone()
+            if row and (self._loads(row["payload_json"])!={**u["payload"],**({"claim_class":u["claim_class"]} if u.get("claim_class") else {})} or self._loads(row["provenance_json"])!=u["provenance"] or any((row[k] or "")!=(u.get(k) or "") for k in ("knowledge_type","title","source_scope","disease_id","component"))):
+                wc.fail(f"result.library_updates[{i}].update_key","stable key already used for different knowledge; use a distinct revision key")
+        return result
+
+    def wilson_submit(self, job_id:int, result:dict[str,Any], output_cursor:str|None=None, *, failed:bool=False)->dict[str,Any]:
+        job=self.wilson_get(job_id)
+        if not job:wc.fail("job_id","Wilson job not found")
+        if not isinstance(result,dict):wc.fail("result","expected object")
+        result=dict(result)
+        control=result.pop("_wilson_control","COMMIT")
+        if control not in ("COMMIT","PREFLIGHT","CHECKPOINT"):wc.fail("result._wilson_control","unknown operation")
+        if failed and control!="COMMIT":wc.fail("failed","not permitted for preflight/checkpoint")
+        # Hash the original submitted body, not the server-enriched result.
+        digest=wc.digest(result,output_cursor,failed)
+        if job["status"] in ("DONE","FAILED"):
+            receipt=job.get("durable_receipt")
+            if control=="COMMIT" and receipt and receipt["submission_sha256"]==digest:
+                return {**receipt,"idempotent_replay":True}
+            wc.fail("job_id","terminal job; retrieve durable receipt; different result requires a separate recovery job")
+        if job["status"] not in ("WAITING","CLAIMED"):wc.fail("job_id","job is not open")
+        if control=="PREFLIGHT":
+            self._wilson_cursor(job,output_cursor,False)
+            try:prepared=self._wilson_prepare(job,result)
+            except wc.ContractError:raise
+            except Exception as exc:raise wc.ContractError("result",str(exc)) from exc
+            return {"wilson_job_id":int(job_id),"status":job["status"],"preflight":True,"completed":False,"normalized_result":prepared,"submission_sha256":digest}
+        if control=="CHECKPOINT":
+            draft=self._wilson_draft(job_id,digest,result,output_cursor,False,"CHECKPOINT")
+            return {"wilson_job_id":int(job_id),"status":job["status"],"completed":False,"draft_id":draft,"submission_sha256":digest}
+        if job["status"]!="CLAIMED":wc.fail("job_id","Wilson job is not claimed")
+        draft=self._wilson_draft(job_id,digest,result,output_cursor,failed,"RECEIVED")
+        try:
+            cursor=self._wilson_cursor(job,output_cursor,failed)
+            if failed:
+                if result.get("terminal_failure_class") not in ("OWNER_CANCELLED","IRRECOVERABLE_SOURCE_UNAVAILABLE","UNRECOVERABLE_RESEARCH_FAILURE") or not str(result.get("terminal_failure_reason") or "").strip():
+                    wc.fail("result.terminal_failure_class","terminal failure requires classified irrecoverable reason; correct/retry or checkpoint instead")
+                prepared=result
+            else:
+                prepared=self._wilson_prepare(job,result)
+            return self.wilson_complete(job_id,prepared,cursor,failed=failed,submission_sha256=digest,draft_id=draft)
+        except Exception as exc:
+            self._wilson_draft(job_id,digest,result,output_cursor,failed,"REJECTED",str(exc)[:2000])
+            if isinstance(exc,wc.ContractError):raise
+            raise wc.ContractError("result",str(exc)) from exc
+
+    def enqueue_wilson_recovery(self, original_job_id:int)->int:
+        original=self.wilson_get(original_job_id)
+        if not original or original["status"]!="FAILED":raise RuntimeError("recovery requires historical FAILED job")
+        existing=self.conn.execute("SELECT wilson_job_id FROM doctor_v2_wilson_jobs WHERE json_extract(batch_json,'$.recovery_of_job_id')=? ORDER BY wilson_job_id DESC LIMIT 1",(int(original_job_id),)).fetchone()
+        if existing:return int(existing[0])
+        batch={**original["batch"],"recovery_of_job_id":int(original_job_id),"knowledge_loop_contract_version":3}
+        return self.enqueue_wilson(original["mode"],batch,original.get("input_cursor"))
+
+    def wilson_complete(self, job_id:int, result:dict[str,Any], output_cursor:str|None=None, *, failed:bool=False, submission_sha256:str, draft_id:int)->dict[str,Any]:
         r=self.conn.execute("select * from doctor_v2_wilson_jobs where wilson_job_id=?",(int(job_id),)).fetchone()
         if not r or r["status"]!="CLAIMED": raise RuntimeError("Wilson job is not claimed")
         batch=self._loads(r["batch_json"])
-        if not failed:
-            self._validate_wilson_knowledge_contract(
-                mode=str(r["mode"] or ""), batch=batch, result=result
-            )
         required=[x for x in (batch.get("required_validations") or []) if isinstance(x,dict)]
         validations=[x for x in (result.get("validations") or []) if isinstance(x,dict)]
         if required and not failed:
@@ -1301,9 +1485,8 @@ class DoctorV2Runtime:
                         )
                         self.conn.execute(
                             """insert into doctor_v2_protocol_candidates(protocol_id,origin,state,disease_id,candidate_json)
-                               values(?, 'INTERNAL_FIELD', 'FIELD_TESTING', ?, ?)
-                               on conflict(protocol_id) do nothing""",
-                            (new_pid,disease_id,self._j(replacement)),
+                               values(?, ?, 'CANDIDATE', ?, ?)""",
+                            (new_pid,str(replacement.get("origin") or current.get("origin") or "INTERNAL_FIELD"),disease_id,self._j(replacement)),
                         )
                         governance_results.append({"protocol_id":pid,"action":"REVISE","replacement_protocol_id":new_pid})
                 for vr in validation_results:
@@ -1315,7 +1498,13 @@ class DoctorV2Runtime:
                         ))
 
             status="FAILED" if failed else "DONE"
+            # Visible to the derived index inside this SAME transaction only.
+            # Any rebuild/receipt failure rolls back job state, science and cursor.
             self.conn.execute("update doctor_v2_wilson_jobs set status=?,result_json=?,output_cursor=?,completed_at=CURRENT_TIMESTAMP where wilson_job_id=?",(status,self._j(result),output_cursor,int(job_id)))
+            library_rebuild={"ok":True,"skipped":True}
+            if not failed:
+                library_rebuild=self.knowledge_library.rebuild(manage_transaction=False)
+                if not library_rebuild.get("ok"):raise RuntimeError("Knowledge Library rebuild failed")
             cursor_to=batch.get("cursor_to") if isinstance(batch,dict) else None
             if not failed and cursor_to is not None:
                 try:
@@ -1323,21 +1512,26 @@ class DoctorV2Runtime:
                 except Exception:
                     persisted_cursor=None
                 if persisted_cursor is not None:
-                    self.conn.execute("insert into doctor_v2_wilson_cursors(stream,cursor_value) values('FIELD_CASE_REPORTS',?) on conflict(stream) do update set cursor_value=excluded.cursor_value,updated_at=CURRENT_TIMESTAMP",(persisted_cursor,))
-        library_rebuild={"ok":True,"skipped":True}
+                    self.conn.execute("insert into doctor_v2_wilson_cursors(stream,cursor_value) values('FIELD_CASE_REPORTS',?) on conflict(stream) do update set cursor_value=CASE WHEN CAST(excluded.cursor_value AS INTEGER)>CAST(cursor_value AS INTEGER) THEN excluded.cursor_value ELSE cursor_value END,updated_at=CURRENT_TIMESTAMP",(persisted_cursor,))
+            if not failed and r["mode"]=="NIGHTLY_RESEARCH" and output_cursor:
+                self.conn.execute("insert into doctor_v2_wilson_cursors(stream,cursor_value) values('EXTERNAL_RESEARCH',?) on conflict(stream) do update set cursor_value=MAX(cursor_value,excluded.cursor_value),updated_at=CURRENT_TIMESTAMP",(output_cursor,))
+            receipt={
+                "wilson_job_id":int(job_id),"status":status,"completed":True,
+                "submission_sha256":submission_sha256,"draft_id":draft_id,
+                "wilson_library_updates":int(wilson_library_updates),
+                "knowledge_library":library_rebuild,"output_cursor":output_cursor,
+                "persisted_field_case_cursor":persisted_cursor,
+                "validation_results":validation_results,"governance_results":governance_results,
+                "publication_queue":publication_queue,
+                "protocol_ids":[p["protocol_id"] for p in result.get("protocol_candidates",[]) if isinstance(p,dict)],
+                "recovery_of_job_id":batch.get("recovery_of_job_id"),
+            }
+            self.conn.execute("INSERT INTO doctor_wilson_commit_receipts(wilson_job_id,submission_sha256,receipt_json) VALUES(?,?,?)",(int(job_id),submission_sha256,self._j(receipt)))
+            self.conn.execute("UPDATE doctor_wilson_submission_drafts SET state='COMMITTED',error=NULL,updated_at=CURRENT_TIMESTAMP WHERE draft_id=?",(int(draft_id),))
         if not failed:
-            library_rebuild=self.rebuild_knowledge_library()
-        return {
-            "wilson_job_id":int(job_id),
-            "status":status,
-            "wilson_library_updates":int(wilson_library_updates),
-            "knowledge_library":library_rebuild,
-            "output_cursor":output_cursor,
-            "persisted_field_case_cursor":persisted_cursor,
-            "validation_results":validation_results,
-            "governance_results":governance_results,
-            "publication_queue":publication_queue,
-        }
+            self.knowledge_library_status=library_rebuild
+            self.knowledge_library_error=""
+        return receipt
 
     @staticmethod
     def _normalize_field_case_cursor(value:Any)->int:
@@ -1366,6 +1560,9 @@ class DoctorV2Runtime:
     def build_hourly_wilson_batch(self)->dict[str,Any]|None:
         cursor=self._normalize_field_case_cursor(self.ensure_wilson_baseline())
         rows=[dict(r) for r in self.conn.execute("select case_id,client_id,source_key,summary,disease_id,state,outcome,result_json,updated_at from doctor_cases where outcome is not null and case_id>? order by case_id",(cursor,))]
+        from routing_identity import quarantine_ids
+        held=quarantine_ids(self.conn)
+        rows=[r for r in rows if int(r["case_id"]) not in held]
         if not rows:return None
         for r in rows:r["result"]=self._loads(r.pop("result_json",None))
         return {
