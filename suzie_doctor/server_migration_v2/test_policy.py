@@ -100,6 +100,11 @@ def main() -> None:
         check=True,
     )
     subprocess.run([sys.executable,"-m","unittest","-v","test_routing_identity"],cwd=repo_root / "suzie_doctor/live_runtime/doctor_server",check=True)
+    # Run the new pure-Python functional regressions when this feature is present.
+    functional_contract=repo_root / "suzie_doctor/live_runtime/doctor_server/test_functional_contract.py"
+    assert functional_contract.is_file()
+    subprocess.run([sys.executable,"-m","unittest","-v","test_functional_contract"],cwd=functional_contract.parent,check=True)
+    subprocess.run([sys.executable,str(repo_root/"suzie_doctor/server_migration_v2/test_functional_trace.py")],check=True)
     print("PASS doctor_server_v2_policy")
 
 if __name__ == "__main__":

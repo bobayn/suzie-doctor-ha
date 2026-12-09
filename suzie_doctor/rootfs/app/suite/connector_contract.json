@@ -1,6 +1,6 @@
 {
   "name": "suzie-doctor-connector",
-  "version": "0.1.8-dev",
+  "version": "0.1.9-dev",
   "interface_version": 1,
   "canonical_core": true,
   "treatment_path": "doctor.diagnose|doctor.action.request -> signed_execution_package -> ProtocolEngine",
@@ -69,7 +69,7 @@
         "execute",
         "risk_assessment"
       ],
-      "description": "Consult Doctor Server and optionally execute only a validated signed treatment after Suzie Doctor supplies its own contextual autonomous risk assessment.",
+      "description": "Consult Doctor Server and optionally execute only a validated signed treatment after Suzie Doctor supplies its own contextual autonomous risk assessment. Exact CASE read-only functional verification may be commissioned by the server during a signed client poll; never supply its contract yourself.",
       "input_schema": {
         "type": "object",
         "properties": {

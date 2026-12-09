@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import asyncio
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
@@ -129,6 +131,7 @@ class ConnectorCore:
             ),
             "treatment_path": str(self.contract.get("treatment_path") or ""),
             "field_actions": list(self.contract.get("field_actions") or []),
+            "functional_verification": {"version":1,"transport":"server_commissioned_exact_case_read_only","invocation":"doctor.diagnose execute=false with FIELD_CASE_DIAGNOSTIC","treatment_credit":False},
         }
 
     async def invoke(
@@ -210,6 +213,11 @@ class ConnectorCore:
             if not isinstance(evidence, dict):
                 raise ConnectorError("doctor.diagnose requires evidence object")
             execute = bool(args.get("execute", False))
+            evidence=dict(evidence)
+            functional_contract=evidence.pop("server_functional_probe",None)
+            if functional_contract is not None:
+                if execute or trusted.get("source")!="doctor_server_command_bridge" or not trusted.get("command_id") or not isinstance(functional_contract,dict) or functional_contract.get("case_id")!=trusted.get("case_id"):
+                    raise ConnectorError("functional probe requires exact server command binding")
             if "explicit_confirmation" in args:
                 raise ConnectorError(
                     "explicit_confirmation is obsolete; Suzie Doctor must supply "
@@ -239,12 +247,21 @@ class ConnectorCore:
                     "reason": "suite_incompatible",
                     "suite": self.suite.status(),
                 }
-            return await self.diagnose_callback(
+            answer=await self.diagnose_callback(
                 evidence,
                 execute=execute,
                 risk_assessment=risk_assessment,
                 execution_actor=actor,
             )
+            if functional_contract is not None:
+                from .functional_trace import probe, digest
+                try:
+                    verification=await asyncio.wait_for(probe(self.ha,functional_contract),timeout=35)
+                except asyncio.TimeoutError:
+                    verification={"contract_sha256":digest(functional_contract),"observed_at":datetime.now(timezone.utc).isoformat(),"status":"INCONCLUSIVE","passes":[],"scope":functional_contract.get("scope","EXACT_AUTOMATION_ACTION"),"error_class":"TimeoutError"}
+                verification.update(case_id=trusted["case_id"],command_id=trusted["command_id"])
+                answer={**answer,"functional_verification":verification}
+            return answer
 
         if tool_name == "ha.config.read":
             return {"config": await self.ha.get_config()}

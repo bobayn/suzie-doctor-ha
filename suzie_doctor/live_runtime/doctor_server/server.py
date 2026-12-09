@@ -37,7 +37,7 @@ from doctor_v2_extension import V2Extension
 from protocol_factory import build_card as build_generated_protocol_card
 from wake_protocol import prepare as prepare_wake_protocol
 
-SERVER_VERSION = "0.2.28-v2-dev"
+SERVER_VERSION = "0.2.29-v2-dev"
 CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 ALLOWED_NETWORKS = [
     ipaddress.ip_network(network.strip())
@@ -1889,6 +1889,12 @@ class DoctorServer:
                         if tool_name == "doctor.diagnose" and arguments["evidence"]["field_case_id"] != case_id:
                             raise JournalConflict("Field diagnostic Case mismatch")
                         scope["wake_read_call"] = call_id
+                if tool_name=="doctor.diagnose":
+                    from functional_contract import reject_model_contract
+                    try:
+                        reject_model_contract(arguments)
+                    except ValueError as exc:
+                        raise JournalConflict(str(exc)) from exc
                 command = self.command_bridge.enqueue(
                     client_id=str(case["client_id"]),
                     case_id=case_id,
@@ -1934,13 +1940,29 @@ class DoctorServer:
             raise web.HTTPNotFound(text=str(exc))
 
     async def client_command_poll(self, request: web.Request) -> web.Response:
-        _, client = await self.authenticated_body(request)
+        body, client = await self.authenticated_body(request)
         client_id = str(client["client_id"])
+        def prepare(command):
+            if command["tool_name"]!="doctor.diagnose":
+                return None
+            from functional_contract import prepare_poll_contract
+            from routing_identity import validate_case_route
+            if not self.config.get("functional_verification_enabled",False) or body.get("functional_probe_version")!=1:
+                return None
+            try:
+                case=self.journal.get_case(command["case_id"])
+                if not validate_case_route(self.v2_ext.runtime.conn,command["case_id"]):
+                    return None
+                return prepare_poll_contract(self.command_bridge.conn,command,case,body,True)
+            except (ValueError,KeyError,TypeError,JournalNotFound,JournalConflict):
+                # Ordinary diagnostics still work; no probe/positive credit.
+                return None
         try:
             command = self.command_bridge.poll(
                 eligible=self.wake_command_eligible if self.config.get("wake_transport") else None,
                 client_id=client_id,
                 lease_seconds=120,
+                prepare=prepare,
             )
         except Exception as exc:
             self.db.event(
@@ -2007,6 +2029,8 @@ class DoctorServer:
             before_command = self.command_bridge.get(command_id)
             if before_command.get("client_id")!=client_id or before_command.get("status")!="CLAIMED":
                 raise CommandBridgeError("command result requires exact claimed command")
+            from functional_contract import sanitize_client_result
+            result=sanitize_client_result(before_command,result)
             if str(before_command.get("tool_name") or "") == "doctor.action.request":
                 final_exec_state = "VERIFIED_FAIL"
                 if not error:
@@ -2090,6 +2114,8 @@ class DoctorServer:
                 from routing_identity import validate_case_route
                 if not validate_case_route(self.v2_ext.runtime.conn,case_id):
                     raise JournalConflict("ROUTING_REVIEW_REQUIRED: CASE identity inconsistent")
+                # Functional proof is server-owned; Field text is never its source.
+                result_payload.pop("functional_verification",None)
                 if self.config.get("wake_transport"):
                     result_payload=self.attest_wake_protocol(case_id,str(body.get("outcome") or ""),result_payload)
                 result_payload=self.attest_field_one_shot(
@@ -2388,9 +2414,25 @@ class DoctorServer:
         repair=problem.get("active_repair") if isinstance(problem.get("active_repair"),dict) else None
         original=problem.get("original_functional_criterion") or {}
         if original.get("type")=="ha_runtime_function" and str(outcome or "").upper() in {"SUCCESS","RESOLVED"}:
-            # The currently commissioned client bridge has no exact automation/snapshot functional probe.
-            # Do not accept unrelated Repair disappearance, generic recovery, or model self-attestation.
-            raise ValueError("FUNCTIONAL_VERIFY_UNAVAILABLE: exact runtime function requires a commissioned, attested probe")
+            # A read-only probe can attest observed recovery, not successful treatment.
+            if not self.config.get("functional_verification_enabled",False):
+                raise ValueError("FUNCTIONAL_VERIFY_UNAVAILABLE: functional probe not commissioned")
+            if str(outcome or "").upper()!="RESOLVED":
+                raise ValueError("read-only probe cannot credit successful treatment")
+            from functional_contract import attest_observation
+            out=dict(result)
+            out["functional_verification"]=attest_observation(self.command_bridge.conn,case)
+            if out["functional_verification"].get("scope")=="HTTP_FALLBACK_SNAPSHOT_ONLY":
+                raise ValueError("Snapshot verified, but original end-to-end function remains unverified")
+            out.pop("new_protocol_evidence",None)
+            # Keep reported actions in history, but do not turn an observation
+            # of recovery into verified treatment or a positive protocol episode.
+            out.pop("successful_actions",None)
+            out.pop("verified_facts",None)
+            out["verify_result"]="OBSERVED_RECOVERY_ONLY"
+            out["verify_passed"]=True
+            out["treatment_credit"]=False
+            return out
         if not repair:
             return result
         normalized_outcome=str(outcome or "").upper()

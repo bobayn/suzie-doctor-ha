@@ -1,3 +1,12 @@
+## 0.2.75-dev / Suite 0.1.17-dev — exact-client functional verification
+
+- Optional server-commissioned read-only verification of the original automation action and exact target.
+- New clients advertise probe capability over the existing authenticated command poll; legacy clients retain ordinary diagnostics.
+- Fresh automation traces, original branch/action, and observed media state transition are required; camera snapshot fallback uses a configured exact target and does not certify end-to-end metering.
+- Probe evidence is bound to command, client, CASE and current session. Later failed or incomplete probes block older success.
+- Read-only observations never earn treatment or protocol-validation credit.
+- Requires paired Doctor Server 0.2.29-v2-dev commissioning; the server feature flag defaults off.
+
 ## Knowledge-base Experimental backfill — 2026-09-25
 
 - Added a deterministic audit/backfill pass across all normalized legacy Protocol Candidates.
