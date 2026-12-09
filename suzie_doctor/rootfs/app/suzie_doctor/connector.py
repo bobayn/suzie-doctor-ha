@@ -210,6 +210,11 @@ class ConnectorCore:
             if not isinstance(evidence, dict):
                 raise ConnectorError("doctor.diagnose requires evidence object")
             execute = bool(args.get("execute", False))
+            evidence=dict(evidence)
+            functional_contract=evidence.pop("server_functional_probe",None)
+            if functional_contract is not None:
+                if execute or trusted.get("source")!="doctor_server_command_bridge" or not trusted.get("command_id") or not isinstance(functional_contract,dict) or functional_contract.get("case_id")!=trusted.get("case_id"):
+                    raise ConnectorError("functional probe requires exact server command binding")
             if "explicit_confirmation" in args:
                 raise ConnectorError(
                     "explicit_confirmation is obsolete; Suzie Doctor must supply "
@@ -239,12 +244,18 @@ class ConnectorCore:
                     "reason": "suite_incompatible",
                     "suite": self.suite.status(),
                 }
-            return await self.diagnose_callback(
+            answer=await self.diagnose_callback(
                 evidence,
                 execute=execute,
                 risk_assessment=risk_assessment,
                 execution_actor=actor,
             )
+            if functional_contract is not None:
+                from .functional_trace import probe
+                verification=await probe(self.ha,functional_contract)
+                verification.update(case_id=trusted["case_id"],command_id=trusted["command_id"])
+                answer={**answer,"functional_verification":verification}
+            return answer
 
         if tool_name == "ha.config.read":
             return {"config": await self.ha.get_config()}

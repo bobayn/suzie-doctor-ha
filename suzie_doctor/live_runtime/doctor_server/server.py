@@ -1889,6 +1889,9 @@ class DoctorServer:
                         if tool_name == "doctor.diagnose" and arguments["evidence"]["field_case_id"] != case_id:
                             raise JournalConflict("Field diagnostic Case mismatch")
                         scope["wake_read_call"] = call_id
+                if tool_name=="doctor.diagnose":
+                    from functional_contract import attach_contract
+                    arguments=attach_contract(self.command_bridge.conn,case,arguments)
                 command = self.command_bridge.enqueue(
                     client_id=str(case["client_id"]),
                     case_id=case_id,
@@ -2388,9 +2391,16 @@ class DoctorServer:
         repair=problem.get("active_repair") if isinstance(problem.get("active_repair"),dict) else None
         original=problem.get("original_functional_criterion") or {}
         if original.get("type")=="ha_runtime_function" and str(outcome or "").upper() in {"SUCCESS","RESOLVED"}:
-            # The currently commissioned client bridge has no exact automation/snapshot functional probe.
-            # Do not accept unrelated Repair disappearance, generic recovery, or model self-attestation.
-            raise ValueError("FUNCTIONAL_VERIFY_UNAVAILABLE: exact runtime function requires a commissioned, attested probe")
+            # A read-only probe can attest observed recovery, not successful treatment.
+            if str(outcome or "").upper()!="RESOLVED":
+                raise ValueError("read-only probe cannot credit successful treatment")
+            from functional_contract import attest_observation
+            out=dict(result)
+            out["functional_verification"]=attest_observation(self.command_bridge.conn,case)
+            if out["functional_verification"].get("scope")=="HTTP_FALLBACK_SNAPSHOT_ONLY":
+                raise ValueError("Snapshot verified, but original end-to-end function remains unverified")
+            out.pop("new_protocol_evidence",None)
+            return out
         if not repair:
             return result
         normalized_outcome=str(outcome or "").upper()
