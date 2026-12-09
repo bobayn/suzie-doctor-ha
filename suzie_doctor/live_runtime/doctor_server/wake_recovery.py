@@ -33,6 +33,34 @@ def read_only(tool, raw, job_id):
         return set(a)<={"domain"} and isinstance(a.get("domain",""),str)
     return not a
 
+def safely_requeued(source, job, cid):
+    """Prove canonical release, or prove this manifest member was never assigned.
+    No owner, no result and no mutation; never reset a CASE here.
+    """
+    case=source.execute("""SELECT state,dialog_id,doctor_session_id,lease_expires,
+        claim_token_hash,dispatch_token,closed_at,outcome FROM doctor_cases WHERE case_id=?""",(job,)).fetchone()
+    if not case or case[0]!="FOR_SUZIE" or any(x is not None for x in case[1:]):
+        return False
+    events=source.execute("""SELECT action,session_id,detail_json,seq FROM doctor_journal_events
+        WHERE case_id=? ORDER BY seq""",(job,)).fetchall()
+    if not events:return False
+    if len(events)==1 and events[0][0]=="CASE_ESCALATED_TO_SUZIE":
+        return not source.execute("SELECT 1 FROM doctor_client_commands WHERE case_id=? LIMIT 1",(job,)).fetchone()
+    # Require the last ownership lifecycle to be the exact expired Wake session.
+    last=events[-1]
+    if last[0]!="CASE_REQUEUED_STALE_SESSION" or not last[1]:return False
+    sid=last[1]
+    if json.loads(last[2]).get("reason")!="claim_lease_expired":return False
+    session=source.execute("""SELECT status,current_case_id,closed_at,dialog_id,dispatch_job_id
+        FROM doctor_sessions WHERE session_id=?""",(sid,)).fetchone()
+    if not session or session[0]!="EXPIRED" or session[1] is not None or not session[2] or session[3]!="wake:"+cid or session[4]!=cid:
+        return False
+    own=[e for e in events if e[1]==sid]
+    assigned=[e for e in own if e[0]=="WEB_DIALOG_ASSIGNED" and json.loads(e[2]).get("dialog_id")=="wake:"+cid and json.loads(e[2]).get("dispatch_job_id")==cid]
+    claimed=[e for e in own if e[0]=="CASE_CLAIMED"]
+    expired=[e for e in own if e[0]=="DOCTOR_SESSION_EXPIRED" and json.loads(e[2]).get("reason")=="claim_lease_expired"]
+    return bool(len(assigned)==len(claimed)==len(expired)==1 and assigned[0][3]<claimed[0][3]<expired[0][3]<last[3])
+
 def assess(source, ledger, row, now):
     key=row["request_key"]; cid=row["id"]
     bound=ledger.execute("SELECT role,state,call_id FROM delivery WHERE request_key=?",(key,)).fetchone()
@@ -70,9 +98,14 @@ def assess(source, ledger, row, now):
                 return role,ids,"canonical House/Wilson result not DONE; review required"
             continue
         case=source.execute("SELECT state,dialog_id,lease_expires,doctor_session_id,closed_at,outcome FROM doctor_cases WHERE case_id=?",(job,)).fetchone()
-        if not case or case[1]!="wake:"+cid:
+        if not case:
+            return role,ids,"case missing"
+        if case[0]=="FOR_SUZIE":
+            if not safely_requeued(source,job,cid):
+                return role,ids,"canonical release or never-assigned history not proven"
+        elif case[1]!="wake:"+cid:
             return role,ids,"case ownership/state not proven"
-        if case[0] in ("RESOLVED","HUMAN_REQUIRED","FAILED"):
+        elif case[0] in ("RESOLVED","HUMAN_REQUIRED","FAILED"):
             # Canonical completion may precede transport timeout. Require exact
             # closed session, terminal journal event and no remaining owner.
             session=source.execute("SELECT status,current_case_id,closed_at,dialog_id FROM doctor_sessions WHERE session_id=?",(case[3],)).fetchone()
