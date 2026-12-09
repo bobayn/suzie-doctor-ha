@@ -1,9 +1,9 @@
 {
   "suite_name": "Suzie Doctor Suite",
-  "suite_version": "0.1.16-dev",
-  "app_version": "0.2.74-dev",
+  "suite_version": "0.1.17-dev",
+  "app_version": "0.2.75-dev",
   "connector": {
-    "version": "0.1.8-dev",
+    "version": "0.1.9-dev",
     "interface_version": 1,
     "canonical_core": true,
     "schema_version": 1

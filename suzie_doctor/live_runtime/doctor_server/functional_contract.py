@@ -47,12 +47,41 @@ def derive(problem):
     return None
 
 
+PROBE_VERSION=1
+
+def reject_model_contract(arguments):
+    ev=arguments.get("evidence")
+    if isinstance(ev,dict) and "server_functional_probe" in ev:
+        raise ValueError("functional probe contract is server owned")
+
+def prepare_poll_contract(db,command,case,request_body,enabled,now=None):
+    """Only the authenticated poll can commission an exact, current CASE probe."""
+    now=now or datetime.now(timezone.utc)
+    if not enabled or type(request_body.get("functional_probe_version")) is not int or request_body["functional_probe_version"]!=PROBE_VERSION:
+        return None
+    if command.get("tool_name")!="doctor.diagnose" or command.get("status")!="QUEUED":
+        return None
+    ctx=command.get("trusted_context") or {}
+    if ctx.get("source")!="doctor_ai" or ctx.get("case_id")!=case.get("case_id"):
+        return None
+    if command.get("case_id")!=case.get("case_id") or command.get("client_id")!=case.get("client_id"):
+        return None
+    if case.get("state") not in ("CLAIMED","VERIFYING") or not case.get("doctor_session_id") or not case.get("dialog_id"):
+        return None
+    if not case.get("lease_expires") or stamp(case["lease_expires"])<=now:
+        return None
+    if ctx.get("wake_read_call") and case["dialog_id"]!="wake:"+ctx["wake_read_call"]:
+        return None
+    args=attach_contract(db,case,command["arguments"])
+    if not (args.get("evidence") or {}).get("server_functional_probe"):
+        return None
+    return args,{**ctx,"functional_probe_version":PROBE_VERSION,"functional_session_id":case["doctor_session_id"],"functional_dialog_id":case["dialog_id"]}
+
 def attach_contract(db,case,arguments):
     from copy import deepcopy
     args=deepcopy(arguments)
+    reject_model_contract(args)
     ev=args.get("evidence")
-    if isinstance(ev,dict) and "server_functional_probe" in ev:
-        raise ValueError("functional probe contract is server owned")
     if args.get("execute") is not False or not isinstance(ev,dict) or ev.get("routing_intent")!="FIELD_CASE_DIAGNOSTIC" or ev.get("field_case_id")!=case["case_id"]:
         return args
     c=derive(case.get("problem") or {})
@@ -80,25 +109,43 @@ def attest_observation(db,case,now=None):
     if not expected:raise ValueError("exact functional probe unsupported")
     expected["case_id"]=case["case_id"]
     expected["not_before"]=effective_cutoff(db,case,expected).isoformat()
-    for row in db.execute("""SELECT command_id,arguments_json,result_json,created_at,completed_at,trusted_context_json
+    rows=db.execute("""SELECT command_id,arguments_json,result_json,created_at,completed_at,trusted_context_json,status
         FROM doctor_client_commands WHERE case_id=? AND client_id=? AND tool_name='doctor.diagnose'
-        AND status='COMPLETED' ORDER BY created_at DESC""",(case["case_id"],case["client_id"])):
-        cid,raw,rr,created,completed,ctx=row
+        ORDER BY created_at DESC,command_id DESC""",(case["case_id"],case["client_id"])).fetchall()
+    for cid,raw,rr,created,completed,ctx,status in rows:
         a=json.loads(raw);r=json.loads(rr);t=json.loads(ctx)
         if t.get("source")!="doctor_ai" or t.get("case_id")!=case["case_id"] or a.get("execute") is not False:continue
+        ev=a.get("evidence") or {}
+        if not isinstance(ev,dict) or ev.get("routing_intent")!="FIELD_CASE_DIAGNOSTIC" or ev.get("field_case_id")!=case["case_id"]:continue
+        if t.get("functional_probe_version")!=PROBE_VERSION or t.get("functional_session_id")!=case.get("doctor_session_id") or t.get("functional_dialog_id")!=case.get("dialog_id"):break
+        # The newest commissioned probe is authoritative. An unfinished, failed,
+        # invalid or outdated result cannot be hidden by an older passing result.
         c=(a.get("evidence") or {}).get("server_functional_probe")
-        if c!=expected:continue
         p=r.get("functional_verification") or {}
-        if p.get("status")!="PASS" or p.get("contract_sha256")!=digest(c):continue
-        if p.get("case_id")!=case["case_id"] or p.get("command_id")!=cid:continue
-        if p.get("scope")!=expected.get("scope","EXACT_AUTOMATION_ACTION"):continue
+        if status!="COMPLETED" or c!=expected:break
+        if p.get("status")!="PASS" or p.get("contract_sha256")!=digest(c):break
+        if p.get("case_id")!=case["case_id"] or p.get("command_id")!=cid:break
+        if p.get("scope")!=expected.get("scope","EXACT_AUTOMATION_ACTION"):break
         try:
             observed=stamp(p["observed_at"]);done=stamp(completed)
-            if not (stamp(created)<=observed<=done<=now and now-observed<=timedelta(minutes=10)):continue
+            if not (stamp(created)<=observed<=done<=now and now-observed<=timedelta(minutes=10)):break
             passes=p["passes"]
-            if not isinstance(passes,list) or len({x["run_id"] for x in passes})<expected["min_passes"]:continue
+            if not isinstance(passes,list) or len(passes)!=expected["min_passes"] or len({x["run_id"] for x in passes})!=len(passes):break
             cutoff=max(stamp(expected["not_before"]),observed-timedelta(seconds=expected["max_age_seconds"]))
-            if not all(cutoff<=stamp(x["action_at"])<=observed for x in passes):continue
-        except (KeyError,TypeError,ValueError,OverflowError):continue
+            if not all(isinstance(x["run_id"],str) and x["run_id"] and cutoff<=stamp(x["action_at"])<=observed for x in passes):break
+        except (KeyError,TypeError,ValueError,OverflowError):break
         return {"verified_by":"authenticated_exact_client_read_only_probe","command_id":cid,"problem_key":expected["problem_key"],"scope":p["scope"],"observed_at":p["observed_at"],"passes":passes,"treatment_credit":False}
     raise ValueError("FUNCTIONAL_VERIFY_UNAVAILABLE: no fresh exact-client functional evidence")
+
+def sanitize_client_result(command,result):
+    """Never keep unsolicited or mismatched functional proof in the ledger."""
+    r=dict(result)
+    p=r.pop("functional_verification",None)
+    ctx=command.get("trusted_context") or {}
+    evidence=(command.get("arguments") or {}).get("evidence")
+    contract=evidence.get("server_functional_probe") if isinstance(evidence,dict) else None
+    if (command.get("tool_name")=="doctor.diagnose" and (command.get("arguments") or {}).get("execute") is False and ctx.get("functional_probe_version")==PROBE_VERSION and isinstance(contract,dict) and isinstance(p,dict)
+            and p.get("command_id")==command["command_id"] and p.get("case_id")==command["case_id"]
+            and p.get("contract_sha256")==digest(contract) and p.get("status") in ("PASS","FAIL","INCONCLUSIVE")):
+        r["functional_verification"]=p
+    return r

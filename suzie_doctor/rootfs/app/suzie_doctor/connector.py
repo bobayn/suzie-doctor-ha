@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import asyncio
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
@@ -129,6 +131,7 @@ class ConnectorCore:
             ),
             "treatment_path": str(self.contract.get("treatment_path") or ""),
             "field_actions": list(self.contract.get("field_actions") or []),
+            "functional_verification": {"version":1,"transport":"server_commissioned_exact_case_read_only","invocation":"doctor.diagnose execute=false with FIELD_CASE_DIAGNOSTIC","treatment_credit":False},
         }
 
     async def invoke(
@@ -251,8 +254,11 @@ class ConnectorCore:
                 execution_actor=actor,
             )
             if functional_contract is not None:
-                from .functional_trace import probe
-                verification=await probe(self.ha,functional_contract)
+                from .functional_trace import probe, digest
+                try:
+                    verification=await asyncio.wait_for(probe(self.ha,functional_contract),timeout=35)
+                except asyncio.TimeoutError:
+                    verification={"contract_sha256":digest(functional_contract),"observed_at":datetime.now(timezone.utc).isoformat(),"status":"INCONCLUSIVE","passes":[],"scope":functional_contract.get("scope","EXACT_AUTOMATION_ACTION"),"error_class":"TimeoutError"}
                 verification.update(case_id=trusted["case_id"],command_id=trusted["command_id"])
                 answer={**answer,"functional_verification":verification}
             return answer

@@ -1,10 +1,10 @@
-# Functional verification prototype (draft; not deployed)
+# Functional verification release candidate (not commissioned)
 
 This branch contains paired Doctor Server and HA client changes. Do not deploy one
 side independently or assume an unchanged app version advertises the new capability.
-No version bump, released package, or live commissioning is represented here.
+Target versions: App 0.2.75-dev, Suite 0.1.17-dev, Connector 0.1.9-dev, Server 0.2.29-v2-dev. The source is release-candidate code; real HA commissioning remains separate.
 
-- The server owns the probe contract and binds it to the original immutable CASE.
+- Set the server config boolean functional_verification_enabled only after commissioning. Default false. The signed client poll advertises functional_probe_version=1; old clients get no probe. The server owns the probe contract and binds it to the original immutable CASE, current session and exact command.
 - The client reads existing HA automation traces and history; it never triggers an
   automation, writes a state, or operates a physical device to prove success.
 - Exact service, target, fresh action timestamp, and actual execution are required.
@@ -24,12 +24,11 @@ is a JSON object keyed by exact automation entity ID. Example (synthetic names):
 Only camera targets and a specific trigger entity are accepted; absent mapping is
 unsupported. The actual installation's target mapping must remain private.
 
-Before release: verify connector contract, enrolled-client compatibility, real HA
-WebSocket trace response and recorder history semantics, paired server/client
-versioning, complete compatibility suite and authenticated end-to-end execution.
+Before production activation: verify real HA WebSocket trace response and recorder history semantics on the actual enrolled client. Synthetic tests include real HTTPS and Ed25519-authenticated client/server exchange; the HA adapter is mocked. A passing synthetic test is not a verified real device treatment.
 Do not interrupt an active Field session. The installed server's existing
 fail-closed guard remains in force until that review.
 
 Synthetic tests:
 - python -m unittest -v test_functional_contract (this directory)
 - python ../../server_migration_v2/test_functional_trace.py
+- python ../../server_migration_v2/test_functional_transport.py (requires aiohttp, cryptography, PyYAML)

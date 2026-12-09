@@ -42,15 +42,21 @@ def trigger_matches(detail,c):
 
 def actual_transition(history,when):
     if not isinstance(history,list):return False
-    t=stamp(when);off=False
+    t=stamp(when);records=[]
     for s in history:
         if not isinstance(s,dict):continue
         try: ts=stamp(s.get("last_changed") or s.get("last_updated"))
         except (ValueError,TypeError,OverflowError):continue
         if ts<t-timedelta(seconds=10) or ts>t+timedelta(seconds=60):continue
-        state=s.get("state")
-        if state=="off":off=True
-        if off and ts>t and state in {"on","idle","playing","paused"}:return True
+        records.append((ts,s.get("state")))
+    records.sort(key=lambda r:r[0])
+    before=[state for ts,state in records if ts<=t]
+    after=[state for ts,state in records if ts>t]
+    if not before or before[-1]!="off":return False
+    for state in after:
+        if state=="off":continue
+        # Unknown/unavailable breaks evidence of the exact transition.
+        return state in {"on","idle","playing","paused"}
     return False
 
 async def probe(ha,c,now=None):
@@ -68,12 +74,16 @@ async def probe(ha,c,now=None):
         if not isinstance(runs,list):return report
         cutoff=max(stamp(c["not_before"]),now-timedelta(seconds=c["max_age_seconds"]))
         ordered=sorted(runs,key=lambda x:stamp((x.get("timestamp") or {}).get("start")),reverse=True)[:20]
+        seen=set()
         for run in ordered:
             start=stamp((run.get("timestamp") or {}).get("start"))
             if start<cutoff:break
             if start>now:continue
+            if not isinstance(run.get("run_id"),str) or not run["run_id"] or run["run_id"] in seen:continue
+            seen.add(run["run_id"])
             status=run.get("script_execution")
-            if status in {"failed_conditions","aborted"}:continue
+            if status=="failed_conditions":continue
+            if status=="aborted":return report
             if status=="error" or run.get("error"):
                 report["status"]="FAIL";report["failed_run_id"]=run.get("run_id");return report
             if status!="finished" or run.get("state")!="stopped":continue

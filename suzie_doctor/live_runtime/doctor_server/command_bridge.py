@@ -160,6 +160,7 @@ class ClientCommandBridge:
         client_id: str,
         lease_seconds: int = 120,
         eligible=None,
+        prepare=None,
     ) -> dict[str, Any] | None:
         self.conn.execute("BEGIN IMMEDIATE")
         try:
@@ -190,6 +191,12 @@ class ClientCommandBridge:
                 self.conn.commit()
                 return None
 
+            # Persist the server-owned contract with the exact claimed command
+            # inside the same transaction, before signing the poll response.
+            prepared=prepare(self._public(row)) if prepare else None
+            if prepared is not None:
+                arguments,context=prepared
+                self.conn.execute("UPDATE doctor_client_commands SET arguments_json=?,trusted_context_json=? WHERE command_id=? AND client_id=? AND status='QUEUED'",(_json(arguments),_json(context),str(row["command_id"]),client_id))
             now_dt = utcnow()
             now = iso(now_dt)
             lease_expires = iso(

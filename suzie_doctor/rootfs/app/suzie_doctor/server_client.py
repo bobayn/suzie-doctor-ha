@@ -299,7 +299,7 @@ class DoctorServerClient:
 
     async def poll_command(self) -> dict[str, Any]:
         """Poll exactly this enrolled client for one server-routed command."""
-        return await self._signed_post("/v1/client/commands/poll", {})
+        return await self._signed_post("/v1/client/commands/poll", {"functional_probe_version":1})
 
     async def update_command_state(self, *, command_id: str, state: str) -> dict[str, Any]:
         return await self._signed_post(

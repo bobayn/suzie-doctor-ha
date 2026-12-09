@@ -45,4 +45,8 @@ class Tests(unittest.TestCase):
         c=contract("camera.snapshot");runs=[run(-60),run(-120)];self.assertEqual(self.status(c,runs,{r["run_id"]:detail(r,c,trigger=False) for r in runs}),"INCONCLUSIVE")
     def test_gas_one_success_insufficient(self):
         c=contract("camera.snapshot");r=run();self.assertEqual(self.status(c,[r],{r["run_id"]:detail(r,c)}),"INCONCLUSIVE")
+    def test_duplicate_runs_cannot_count_twice(self):
+        c=contract("camera.snapshot");r=run();self.assertEqual(self.status(c,[r,r],{r["run_id"]:detail(r,c)}),"INCONCLUSIVE")
+    def test_newer_aborted_is_inconclusive(self):
+        c=contract();r=run();self.assertEqual(self.status(c,[r,run(-20,"aborted")],{r["run_id"]:detail(r,c)}),"INCONCLUSIVE")
 if __name__=="__main__":unittest.main()
