@@ -298,6 +298,13 @@ class CaseJournal:
         if not isinstance(updates, list):
             updates = []
         item = dict(update or {})
+        old_key=problem.get("canonical_problem_key") or problem.get("problem_key")
+        new_key=item.get("canonical_problem_key") or item.get("problem_key")
+        if new_key and old_key!=new_key:
+            raise JournalConflict("ROUTING_CONTRACT: cross-problem merge forbidden")
+        decision_id=item.get("house_decision_id")
+        if decision_id and (decision_id==problem.get("house_decision_id") or any(isinstance(x,dict) and x.get("house_decision_id")==decision_id for x in updates)):
+            return self._case_public(row)
         item["merged_at"] = iso()
         updates.append(item)
         problem["related_house_updates"] = updates[-20:]
@@ -354,6 +361,7 @@ class CaseJournal:
         dispatch_timeout_seconds: int = 300,
         assigned_timeout_seconds: int = 1800,
         actor: str = "doctor_server",
+        eligible=None,
     ) -> list[dict[str, Any]]:
         """Expire abandoned Doctor sessions and release their Cases safely.
 
@@ -414,7 +422,7 @@ class CaseJournal:
                     if stamp is not None and (now_dt - stamp).total_seconds() >= dispatch_timeout_seconds:
                         reason = "dispatch_timeout"
 
-                if not reason:
+                if not reason or (eligible is not None and not eligible(case)):
                     continue
 
                 case_id = int(case["case_id"])
@@ -737,6 +745,7 @@ class CaseJournal:
         self,
         *,
         max_doctors: int,
+        target_case_id: int | None = None,
         actor: str = "doctor_server",
     ) -> dict[str, Any] | None:
         self._begin()
@@ -758,13 +767,13 @@ class CaseJournal:
             case = self.conn.execute(
                 """
                 SELECT * FROM doctor_cases
-                WHERE state='FOR_SUZIE'
+                WHERE state='FOR_SUZIE' AND (? IS NULL OR case_id=?)
                   AND doctor_session_id IS NULL
                   AND dialog_id IS NULL
                   AND (dispatch_retry_after IS NULL OR datetime(dispatch_retry_after) <= datetime('now'))
                 ORDER BY priority DESC, case_id ASC
                 LIMIT 1
-                """
+                """, (target_case_id,target_case_id)
             ).fetchone()
             if not case:
                 self.conn.commit()

@@ -159,6 +159,7 @@ class ClientCommandBridge:
         *,
         client_id: str,
         lease_seconds: int = 120,
+        eligible=None,
     ) -> dict[str, Any] | None:
         self.conn.execute("BEGIN IMMEDIATE")
         try:
@@ -175,15 +176,16 @@ class ClientCommandBridge:
                 self.conn.commit()
                 return None
 
-            row = self.conn.execute(
+            queued = self.conn.execute(
                 """
                 SELECT * FROM doctor_client_commands
                 WHERE client_id=? AND status='QUEUED'
                 ORDER BY created_at, command_id
-                LIMIT 1
                 """,
                 (client_id,),
-            ).fetchone()
+            )
+            row = next((item for item in queued if eligible is None or eligible(item)), None)
+            queued.close()
             if not row:
                 self.conn.commit()
                 return None

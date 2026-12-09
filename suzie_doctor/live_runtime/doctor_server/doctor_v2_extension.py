@@ -10,19 +10,32 @@ from zoneinfo import ZoneInfo
 from aiohttp import web
 from doctor_v2_live import DoctorV2Runtime
 from case_journal import FINAL_CASE_STATES
+from routing_identity import canonical_key, criterion
 from knowledge_candidate_backfill import audit as audit_legacy_candidates
 
-HOUSE_PROJECT_URL="https://chatgpt.com/g/g-p-6ab184e457cc819182e5230e09fdfc18-doktor-khaus"
-WILSON_PROJECT_URL="https://chatgpt.com/g/g-p-6ab1850655508191afad64d3cc104b3a-doktor-vilson"
+from doctor_v2_store import HOUSE_PROJECT_URL, WILSON_PROJECT_URL
+
+EXPERIMENTAL_DECLINE_VALUES = ("DECLINE_EXPERIMENTAL", "NOT_APPLICABLE", "NOT_SAFE", "NOT_USEFUL")
+EXPERIMENTAL_DECLINE_ALIASES = {"DECLINED": "DECLINE_EXPERIMENTAL", "DECLINE": "DECLINE_EXPERIMENTAL"}
+
+def normalize_experimental_decline(result):
+    value = str(result.get("experimental_candidate_disposition") or "").upper().strip()
+    value = EXPERIMENTAL_DECLINE_ALIASES.get(value, value)
+    reason = result.get("experimental_decline_reason")
+    if value not in EXPERIMENTAL_DECLINE_VALUES or not isinstance(reason, str) or not reason.strip():
+        raise web.HTTPBadRequest(text="House DISPATCH_SUZIE with matched Experimental candidates requires VALIDATE_FIRST or result.experimental_candidate_disposition=DECLINE_EXPERIMENTAL|NOT_APPLICABLE|NOT_SAFE|NOT_USEFUL plus nonempty result.experimental_decline_reason")
+    result["experimental_candidate_disposition"] = value
+    result["experimental_decline_reason"] = reason.strip()
 
 class V2Extension:
     def __init__(self, server: Any, db_path: str, schema_path: str) -> None:
         self.server=server
-        self.runtime=DoctorV2Runtime(db_path,schema_path)
+        self.runtime=DoctorV2Runtime(db_path,schema_path,reuse_index=bool(server.config.get("wake_transport")))
         self.tasks:set[asyncio.Task[Any]]=set()
         self.next_hourly=time.monotonic()+3600
         self.runtime.ensure_wilson_baseline()
-        self._reconcile_legacy_experimental_knowledge()
+        if not server.config.get("wake_transport"):
+            self._reconcile_legacy_experimental_knowledge()
 
     def _reconcile_legacy_experimental_knowledge(self)->None:
         normalized_path=Path('/var/lib/suzie-doctor-server/knowledge/normalized_knowledge.json')
@@ -226,10 +239,22 @@ class V2Extension:
         await self.server.require_doctor_operator(request)
         job=self.runtime.house_get(int(request.match_info["job_id"]))
         if not job: raise web.HTTPNotFound(text="House job not found")
+        job["experimental_decision_contract"] = {
+            "when": "DISPATCH_SUZIE with matched experimental candidates",
+            "validate_first": {"house_directive": "VALIDATE_FIRST", "experimental_protocol_id": "matched ID", "validation_stage": "matched stage"},
+            "decline": {"experimental_candidate_disposition": list(EXPERIMENTAL_DECLINE_VALUES), "experimental_decline_reason": "required nonempty reason"},
+            "note": "Put these fields inside result. Do not force validation when a candidate is unsafe, inapplicable or not useful."
+        }
         return web.json_response({"ok":True,"job":job})
 
     async def house_decision(self,request:web.Request)->web.Response:
         body=await self.server.doctor_json_body(request)
+        if not hasattr(self,"_house_route_lock"):
+            self._house_route_lock=asyncio.Lock()
+        async with self._house_route_lock:
+            return await self._house_route_locked(request,body)
+
+    async def _house_route_locked(self,request,body):
         job_id=int(request.match_info["job_id"])
         job=self.runtime.house_get(job_id)
         if not job:
@@ -247,7 +272,16 @@ class V2Extension:
                 (int(row["decision_id"]),),
             ).fetchone()
             if fq: decided["field_queue"]=dict(fq)
-            return web.json_response({"ok":True,"idempotent_replay":True,**decided})
+            legacy=None
+            if fq and fq["legacy_case_id"] is None and fq["status"]=="WAITING":
+                saved=json.loads(row["result_json"])
+                if saved.get("routing_snapshot_version")!=1:
+                    raise web.HTTPConflict(text="Historical queue needs reviewed recovery")
+                self.runtime.mark_resolution_house_decision(job_id,saved)
+                legacy=await self.materialize_house_case(job,saved,decided)
+                fq=self.runtime.conn.execute("select * from doctor_v2_field_queue where source_house_decision_id=?",(int(row["decision_id"]),)).fetchone()
+                decided["field_queue"]=dict(fq)
+            return web.json_response({"ok":True,"idempotent_replay":True,**decided,"legacy_field_case":legacy})
         if job.get("status")!="CLAIMED":
             raise web.HTTPConflict(text="House job is not claimed")
 
@@ -280,17 +314,23 @@ class V2Extension:
             "field_priority":field_priority,
             **(dict(body.get("result") or {}) if isinstance(body.get("result"),dict) else {}),
         }
-        trigger_event=next(
-            (e for e in (job.get("recent_events") or [])
-             if int(e.get("event_id") or 0)==int(job.get("trigger_event_id") or 0)),
-            {},
-        )
-        trigger_payload=trigger_event.get("payload") if isinstance(trigger_event,dict) else {}
-        if not isinstance(trigger_payload,dict):
-            trigger_payload={}
-        trigger_evidence=trigger_payload.get("evidence")
-        if not isinstance(trigger_evidence,dict):
-            trigger_evidence={}
+        trigger_event=job.get("trigger_event") or {}
+        trigger_payload=trigger_event.get("payload") or {}
+        trigger_evidence=trigger_payload.get("evidence") or {}
+        if not isinstance(trigger_evidence,dict): trigger_evidence={}
+        fp=str(trigger_event.get("fingerprint") or trigger_evidence.get("problem_key") or "")
+        source_key=str(trigger_evidence.get("problem_key") or fp)
+        if not fp or source_key!=fp:
+            raise web.HTTPConflict(text="ROUTING_CONTRACT: missing or conflicting trigger identity")
+        for key in ("active_repair","resolution_fingerprint","canonical_problem_key","original_functional_criterion","terminal_resolution_required"):
+            result.pop(key,None)
+        for key,value in (("patient_id",str(job["patient_id"])),("trigger_event_id",int(job["trigger_event_id"])),("problem_key",source_key),("fingerprint",fp)):
+            if key in result and str(result[key])!=str(value):
+                raise web.HTTPConflict(text="ROUTING_CONTRACT: conflicting "+key)
+            result[key]=value
+        result.update(finding_class=finding_class,significance=significance,decision=decision,field_priority=field_priority)
+        result["canonical_problem_key"]=canonical_key(fp,trigger_evidence)
+        result["original_functional_criterion"]=criterion(fp,trigger_evidence)
         active_repair=None
         if (
             str(trigger_evidence.get("kind") or "")=="repair"
@@ -305,6 +345,7 @@ class V2Extension:
                 "problem_key":str(trigger_evidence.get("problem_key") or ""),
                 "ha_severity":str(trigger_evidence.get("ha_severity") or "warning"),
                 "is_fixable":bool(trigger_evidence.get("is_fixable")),
+                "repair_identity":trigger_evidence.get("repair_identity") or {},
                 "translation_key":trigger_evidence.get("translation_key"),
                 "translation_placeholders":trigger_evidence.get("translation_placeholders") or {},
                 "resolution_criterion":trigger_evidence.get("resolution_criterion") or {
@@ -319,58 +360,6 @@ class V2Extension:
                 )
             result["active_repair"]=active_repair
             result["resolution_fingerprint"]=str(active_repair.get("problem_key") or "")
-        elif decision=="DISPATCH_SUZIE":
-            related_candidates=[]
-            result_problem_key=str(result.get("problem_key") or "").strip()
-            if result_problem_key.startswith("repair:"):
-                related_candidates.append({"fingerprint":result_problem_key})
-            result_evidence=result.get("evidence") if isinstance(result.get("evidence"),dict) else {}
-            rd=str(result_evidence.get("repair_domain") or "").strip()
-            ri=str(result_evidence.get("repair_issue_id") or "").strip()
-            if rd and ri:
-                related_candidates.append({"fingerprint":f"repair:{rd}:{ri}","domain":rd,"issue_id":ri})
-            related=trigger_evidence.get("related_findings")
-            if isinstance(related,list):
-                for item in related:
-                    if isinstance(item,dict) and str(item.get("kind") or "")=="repair":
-                        related_candidates.append({
-                            "fingerprint":str(item.get("problem_key") or "").strip(),
-                            "domain":str(item.get("domain") or "").strip(),
-                            "issue_id":str(item.get("issue_id") or "").strip(),
-                        })
-            seen=set()
-            for candidate in related_candidates:
-                key=(str(candidate.get("fingerprint") or ""),str(candidate.get("domain") or ""),str(candidate.get("issue_id") or ""))
-                if key in seen:
-                    continue
-                seen.add(key)
-                context=self.runtime.resolve_active_repair_context(
-                    str(job["patient_id"]),
-                    candidate.get("fingerprint"),
-                    domain=candidate.get("domain"),
-                    issue_id=candidate.get("issue_id"),
-                )
-                if not context:
-                    continue
-                evidence=dict(context.get("evidence") or {})
-                active_repair={
-                    "domain":str(evidence.get("domain") or ""),
-                    "issue_id":str(evidence.get("issue_id") or ""),
-                    "problem_key":str(context.get("fingerprint") or ""),
-                    "ha_severity":str(evidence.get("ha_severity") or "warning"),
-                    "is_fixable":bool(evidence.get("is_fixable")),
-                    "translation_key":evidence.get("translation_key"),
-                    "translation_placeholders":evidence.get("translation_placeholders") or {},
-                    "repair_identity":evidence.get("repair_identity") or {},
-                    "resolution_criterion":evidence.get("resolution_criterion") or {
-                        "type":"ha_repair_absent",
-                        "domain":str(evidence.get("domain") or ""),
-                        "issue_id":str(evidence.get("issue_id") or ""),
-                    },
-                }
-                result["active_repair"]=active_repair
-                result["resolution_fingerprint"]=str(context.get("fingerprint") or "")
-                break
         if decision=="HUMAN_ACTION_REQUIRED":
             human=result.get("human_requirement") if isinstance(result.get("human_requirement"),dict) else {}
             human_type=str(human.get("type") or "").upper().strip()
@@ -419,12 +408,35 @@ class V2Extension:
                 "candidate":matched.get("candidate") or {},
             }
         elif decision=="DISPATCH_SUZIE" and candidates:
-            disposition=str(result.get("experimental_candidate_disposition") or "").upper().strip()
-            decline_reason=str(result.get("experimental_decline_reason") or "").strip()
-            if disposition not in {"DECLINE_EXPERIMENTAL","NOT_APPLICABLE","NOT_SAFE","NOT_USEFUL"} or not decline_reason:
-                raise web.HTTPBadRequest(text="House DISPATCH_SUZIE with matched Experimental candidates requires VALIDATE_FIRST or explicit experimental_candidate_disposition plus reason")
+            normalize_experimental_decline(result)
+        if decision=="DISPATCH_SUZIE":
+            existing=self.runtime.active_case_for_problem(str(job["patient_id"]),result["canonical_problem_key"])
+            if existing:
+                p=self.server.journal.get_case(existing["case_id"])["problem"]
+                if (p.get("experimental_protocol_id") or None)!=(result.get("experimental_protocol_id") or None):
+                    raise web.HTTPConflict(text="Active CASE has a different validation directive; re-evaluate")
+        result["routing_snapshot_version"]=1
+        result["experimental_protocol_candidates_snapshot"]=candidates
         decided=self.runtime.house_decide(job_id,result)
         self.runtime.mark_resolution_house_decision(job_id,result)
+        legacy=await self.materialize_house_case(job,result,decided)
+        await self._finish_assignment("HOUSE",f"house:{job_id}")
+        return web.json_response({"ok":True,**decided,"legacy_field_case":legacy})
+
+    async def materialize_house_case(self,job,result,decided):
+        job_id=int(job["house_job_id"])
+        trigger=job.get("trigger_event") or {}
+        trigger_payload=trigger.get("payload") or {}
+        trigger_evidence=trigger_payload.get("evidence") or {}
+        fp=str(trigger.get("fingerprint") or trigger_evidence.get("problem_key") or "")
+        source_key=str(trigger_evidence.get("problem_key") or fp)
+        if not fp or source_key!=fp or result.get("fingerprint")!=fp or result.get("problem_key")!=source_key:
+            raise web.HTTPConflict(text="ROUTING_CONTRACT: saved decision identity mismatch")
+        if str(result.get("patient_id"))!=str(job["patient_id"]) or int(result.get("trigger_event_id") or 0)!=int(job["trigger_event_id"]):
+            raise web.HTTPConflict(text="ROUTING_CONTRACT: saved decision ownership mismatch")
+        active_repair=result.get("active_repair")
+        decision=result["decision"]; finding_class=result["finding_class"]; significance=result["significance"]; field_priority=result["field_priority"]
+        candidates=result.get("experimental_protocol_candidates_snapshot") or []
         fq=decided.get("field_queue")
         legacy=None
         if fq:
@@ -447,15 +459,25 @@ class V2Extension:
                 except Exception:
                     signed_package=False
                 item["signed_package"]=signed_package
+                prior=self.server.journal.get_case(int(row["case_id"]))
+                prior_problem=prior.get("problem") or {}
+                if (prior_problem.get("canonical_problem_key") or prior_problem.get("problem_key")) != result["canonical_problem_key"]:
+                    continue
                 previous_attempts.append(item)
                 if signed_package and str(row["execution_state"] or "")=="VERIFIED_FAIL":
                     do_not_repeat.append({"action":item["action"],"exact_target":item["exact_target"],"reason":"previous_verified_fail"})
-            problem_key=str((active_repair or {}).get("problem_key") or trigger_evidence.get("problem_key") or trigger_event.get("fingerprint") or "")
-            original_criterion=(active_repair or {}).get("resolution_criterion") or trigger_evidence.get("resolution_criterion")
+            problem_key=source_key
+            original_criterion=(active_repair or {}).get("resolution_criterion") or result["original_functional_criterion"]
             case_problem={
                 "patient_card_version":int(job.get("card_version") or 0),
                 "trigger_event_id":int(job.get("trigger_event_id") or 0),
                 "problem_key":problem_key,
+                "patient_id":str(job["patient_id"]),
+                "fingerprint":fp,
+                "canonical_problem_key":result["canonical_problem_key"],
+                "trigger_evidence":trigger_evidence,
+                "experimental_candidate_disposition":result.get("experimental_candidate_disposition"),
+                "experimental_decline_reason":result.get("experimental_decline_reason"),
                 "domain":str((active_repair or {}).get("domain") or trigger_evidence.get("domain") or ""),
                 "issue_id":str((active_repair or {}).get("issue_id") or trigger_evidence.get("issue_id") or ""),
                 "terminal_resolution_required":bool(active_repair),
@@ -474,11 +496,12 @@ class V2Extension:
                 "previous_attempts":previous_attempts,
                 "do_not_repeat":do_not_repeat,
             }
-            existing_field=self.runtime.active_field_case_for_house(
-                job_id,str(result.get("resolution_fingerprint") or "") or None
-            ) if bool(active_repair) else None
             async with self.server.journal_gate:
+                existing_field=self.runtime.active_case_for_problem(str(job["patient_id"]),result["canonical_problem_key"],result.get("experimental_protocol_id"))
                 if existing_field:
+                    existing_problem=self.server.journal.get_case(existing_field["case_id"])["problem"]
+                    if (existing_problem.get("experimental_protocol_id") or None)!=(result.get("experimental_protocol_id") or None):
+                        raise web.HTTPConflict(text="Active CASE has a different validation directive")
                     case=self.server.journal.merge_house_evidence(
                         int(existing_field["case_id"]),
                         {
@@ -486,6 +509,8 @@ class V2Extension:
                             "house_decision_id":decided["decision_id"],
                             "patient_card_version":case_problem["patient_card_version"],
                             "trigger_event_id":case_problem["trigger_event_id"],
+                            "problem_key":problem_key,
+                            "canonical_problem_key":result["canonical_problem_key"],
                             "summary":result.get("summary"),
                             "house_result":result,
                             "active_repair":case_problem.get("active_repair"),
@@ -508,8 +533,23 @@ class V2Extension:
                     )
             self.runtime.set_field_legacy_case(int(fq["queue_id"]),int(case["case_id"]))
             legacy={"case_id":case["case_id"],"case_ref":case["case_ref"],"created":created,"deduplicated":bool(existing_field)}
-        await self._finish_assignment("HOUSE",f"house:{job_id}")
-        return web.json_response({"ok":True,**decided,"legacy_field_case":legacy})
+        return legacy
+
+    async def recover_pending_house_cases(self):
+        if not hasattr(self,"_house_route_lock"): self._house_route_lock=asyncio.Lock()
+        recovered=[]
+        async with self._house_route_lock:
+            rows=self.runtime.conn.execute("""SELECT q.*,d.house_job_id,d.decision_id,d.result_json FROM doctor_v2_field_queue q
+                JOIN doctor_v2_house_decisions d ON d.decision_id=q.source_house_decision_id
+                WHERE q.status='WAITING' AND q.legacy_case_id IS NULL AND json_extract(d.result_json,'$.routing_snapshot_version')=1
+                ORDER BY q.priority DESC,q.queue_id LIMIT 20""").fetchall()
+            for row in rows:
+                job=self.runtime.house_get(int(row["house_job_id"]))
+                saved=json.loads(row["result_json"])
+                decided={"decision_id":int(row["decision_id"]),"field_queue":dict(row)}
+                self.runtime.mark_resolution_house_decision(int(row["house_job_id"]),saved)
+                recovered.append(await self.materialize_house_case(job,saved,decided))
+        return recovered
 
     async def wilson_get(self,request:web.Request)->web.Response:
         await self.server.require_doctor_operator(request)
@@ -518,33 +558,30 @@ class V2Extension:
         return web.json_response({"ok":True,"job":job})
 
     async def wilson_complete(self,request:web.Request)->web.Response:
+        from wilson_contract import ContractError
         body=await self.server.doctor_json_body(request)
         job_id=int(request.match_info["job_id"])
         existing=self.runtime.wilson_get(job_id)
-        if not existing:
-            raise web.HTTPNotFound(text="Wilson job not found")
-        if existing.get("status") in {"DONE","FAILED"}:
-            return web.json_response({
-                "ok":True,
-                "idempotent_replay":True,
-                "wilson_job_id":job_id,
-                "status":existing.get("status"),
-                "output_cursor":existing.get("output_cursor"),
-            })
-        result=dict(body.get("result") or {}) if isinstance(body.get("result"),dict) else {}
+        if not existing:raise web.HTTPNotFound(text="Wilson job not found")
+        result=body.get("result")
         out=str(body.get("output_cursor") or "") or None
-        if not out and existing.get("mode")=="HOURLY_REVIEW":
-            batch=existing.get("batch") or {}
-            if batch.get("cursor_to") is not None:
-                out=str(batch["cursor_to"])
         try:
-            done=self.runtime.wilson_complete(job_id,result,out,failed=bool(body.get("failed",False)))
-        except RuntimeError as exc:
-            raise web.HTTPBadRequest(text=f"WILSON_RESULT_INVALID: {exc}") from exc
-        await self._finish_assignment("WILSON",f"wilson:{job_id}")
+            done=self.runtime.wilson_submit(job_id,result,out,failed=body.get("failed") is True)
+        except ContractError as exc:
+            current=self.runtime.wilson_get(job_id) or {}
+            draft=current.get("latest_draft") or {}
+            terminal=current.get("status") in ("DONE","FAILED")
+            return web.json_response({"ok":False,"completed":False,"error":"WILSON_RESULT_INVALID",
+                "field_path":exc.path,"detail":exc.message,"retryable":not terminal,
+                "status":current.get("status"),"draft_id":draft.get("draft_id"),
+                "wilson_job_id":job_id},status=409 if terminal else 400)
+        if done.get("completed") and not done.get("idempotent_replay"):
+            await self._finish_assignment("WILSON",f"wilson:{job_id}")
         return web.json_response({"ok":True,**done})
 
     async def _finish_assignment(self,role:str,assignment_id:str)->None:
+        if self.server.config.get("wake_transport"):
+            return
         d=self.runtime.current_dialog(role,assignment_id)
         if d and d.get("state")=="OPEN":
             row=self.runtime.conn.execute("select ordinal from doctor_v2_web_sessions where dialog_id=? and ended_at is null order by ordinal desc limit 1",(d["dialog_id"],)).fetchone()
@@ -590,9 +627,9 @@ class V2Extension:
                 compat_id=9_000_000_000+job_id
                 text=(
                     f"WILSON JOB #{job_id}. Compatibility transport: call doctor.case.get "
-                    f"case_id={compat_id}. Perform returned Wilson job. Finish exactly once "
+                    f"case_id={compat_id}. Perform returned Wilson job using result_contract; resume latest_draft if present. Preflight via result._wilson_control=PREFLIGHT, checkpoint via CHECKPOINT. Correct WILSON_RESULT_INVALID and retry; verify durable_receipt before reporting success. Finish exactly once "
                     f"with doctor.case.complete_next doctor_handle=WILSON:{job_id}, "
-                    "outcome SUCCESS or FAILED, structured result. If batch contains "
+                    "outcome SUCCESS, or FAILED only with classified terminal_failure_class and terminal_failure_reason. If batch contains "
                     "required_validations, return each in result.validations with the exact "
                     "protocol_id, episode_key, success and verified facts. Analyze positive "
                     "and negative evidence; do not rewrite Field facts. Your primary job is to "
@@ -738,7 +775,7 @@ class V2Extension:
                 text=f"CONTINUE HOUSE {assignment}. Re-read doctor.case.get case_id={compat_id}; do not repeat completed work. Finish via doctor.case.complete_next doctor_handle=HOUSE:{job_id}."
             elif role=="WILSON":
                 compat_id=9_000_000_000+job_id
-                text=f"CONTINUE WILSON {assignment}. Re-read doctor.case.get case_id={compat_id}; do not repeat completed work. Finish via doctor.case.complete_next doctor_handle=WILSON:{job_id}."
+                text=f"CONTINUE WILSON {assignment}. Re-read doctor.case.get case_id={compat_id}; resume latest_draft, verify receipt, correct schema errors; do not repeat completed work. Finish via doctor.case.complete_next doctor_handle=WILSON:{job_id}."
             else:
                 text=f"CONTINUE CASE #{job_id}. Same Field Case and dialog; use the existing doctor_handle if present, otherwise call doctor.case.claim case_id={job_id} to resume it. Do not repeat completed actions."
             try:
@@ -763,6 +800,9 @@ class V2Extension:
         return now.hour>=hour,date
 
     def _schedule_wilson(self)->None:
+        # systemd owns scheduled reviews while the external cycle timer is installed.
+        if Path("/etc/systemd/system/suzie-doctor-cycle-wilson.timer").is_file():
+            return
         now_m=time.monotonic()
         if now_m>=self.next_hourly:
             self.next_hourly=now_m+3600
