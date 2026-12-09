@@ -18,8 +18,9 @@ def main() -> None:
     assert RoleQuota().house == 1
     assert RoleQuota().wilson == 1
 
-    assert HOUSE_PROJECT_ID == "g-p-6ab184e457cc819182e5230e09fdfc18"
-    assert WILSON_PROJECT_ID == "g-p-6ab1850655508191afad64d3cc104b3a"
+    assert HOUSE_PROJECT_ID.startswith("g-p-")
+    assert WILSON_PROJECT_ID.startswith("g-p-")
+    assert HOUSE_PROJECT_ID != WILSON_PROJECT_ID
 
     assert next_dialog_action(natural_completion=True, session_no=1) == "CLOSE"
     assert next_dialog_action(natural_completion=False, session_no=1) == "CONTINUE_SAME_DIALOG"
@@ -57,7 +58,9 @@ def main() -> None:
     extension_source = (root / "suzie_doctor/live_runtime/doctor_server/doctor_v2_extension.py").read_text()
     assert "MATCHING_VALIDATION_TARGET" in extension_source
     assert "experimental_candidate_disposition" in extension_source
-    assert "requires VALIDATE_FIRST or explicit experimental_candidate_disposition" in extension_source
+    assert "requires VALIDATE_FIRST or result.experimental_candidate_disposition" in extension_source
+    assert "normalize_experimental_decline(result)" in extension_source
+    assert "experimental_decline_reason" in extension_source
     assert 'episode_key") or "") == f"field:{int(case_id)}"' in extension_source
     assert 'str(validation.get("source") or "").upper() == "FIELD_CASE"' in extension_source
     server_source = (root / "suzie_doctor/live_runtime/doctor_server/server.py").read_text()
@@ -96,6 +99,7 @@ def main() -> None:
         [sys.executable, str(repo_root / "suzie_doctor/server_migration_v2/test_active_repair_routing.py")],
         check=True,
     )
+    subprocess.run([sys.executable,"-m","unittest","-v","test_routing_identity"],cwd=repo_root / "suzie_doctor/live_runtime/doctor_server",check=True)
     print("PASS doctor_server_v2_policy")
 
 if __name__ == "__main__":

@@ -9,11 +9,18 @@ sys.path.insert(0,str(LIVE))
 import doctor_v2_live
 from doctor_v2_live import DoctorV2Runtime
 from protocol_factory import build_card
+from case_journal import CaseJournal
+from command_bridge import ClientCommandBridge
 
 
 def main():
     with TemporaryDirectory() as td:
         db=Path(td)/'server.sqlite3'
+        CaseJournal(db).conn.close()
+        ClientCommandBridge(db).conn.close()
+        doctor_v2_live.MASTER_KB_PATH=Path(td)/"forum_knowledge_base.json"
+        for name,doc in {"forum_knowledge_base.json":{"incidents":[{"id":"INC-EXAMPLE-123","source":"https://github.com/example/project/issues/123"}]},"normalized_knowledge.json":{"diseases":[{"disease_id":"DISEASE-FIXTURE","title":"Synthetic disease","component":"test"}]},"generated_protocols.json":{"protocols":[{"protocol_id":"PROTOCOL-FIXTURE","disease_id":"DISEASE-FIXTURE","title":"Synthetic protocol"}]}}.items():
+            (Path(td)/name).write_text(json.dumps(doc))
         rt=DoctorV2Runtime(db,LIVE/'doctor_v2_schema.sql')
         try:
             assert rt._normalize_field_case_cursor('60') == 60
@@ -62,16 +69,17 @@ def main():
             # into Experimental 0/3 candidates or explicitly rejected.
             ext_pid='EXP-EXT-001'; ext_disease='DISEASE-EXT-001'
             nightly=rt.enqueue_wilson('NIGHTLY_RESEARCH',{
-                'knowledge_loop_contract_version':2,
+                'knowledge_loop_contract_version':3,
                 'purpose':'TREATMENT_INCIDENT_MINING',
                 'research_date':'2026-09-25',
             },'2026-09-25-contract-test')
             assert rt.claim_wilson(nightly)
             try:
-                rt.wilson_complete(nightly,{'summary':'news-like prose only'})
+                rt.wilson_submit(nightly,{'summary':'news-like prose only'})
                 raise AssertionError('Nightly contract accepted prose-only result')
             except RuntimeError as exc:
-                assert 'incident_reviews' in str(exc)
+                assert 'library_updates' in str(exc) or 'incident_reviews' in str(exc)
+                assert rt.wilson_get(nightly)['status']=='CLAIMED'
             ext_candidate={
                 'protocol_id':ext_pid,'origin':'EXTERNAL_WILSON','disease_id':ext_disease,
                 'title':'External controlled recovery','component':'mqtt',
@@ -100,12 +108,33 @@ def main():
                     'incident_key':'github-example-123','source_urls':['https://github.com/example/project/issues/123'],
                     'master_incident_id':master_incident_id,'ingest_result':'ADDED',
                     'treatment_outcome':'SUCCESS','applicability':'POSSIBLE',
-                    'disposition':'CANDIDATE_CREATED','protocol_id':ext_pid,
+                    'disposition':'CANDIDATE_CREATED','protocol_id':ext_pid,'library_update_keys':['external-example-123'],
                 }],
                 'protocol_candidates':[ext_candidate],
+                'library_updates':[{'update_key':'external-example-123','knowledge_type':'EXTERNAL_EVIDENCE','title':'Synthetic MQTT recovery','source_scope':'EXTERNAL','claim_class':'TEMPORARY_RECOVERY','payload':{'observation':'fresh MQTT message received'},'provenance':{'source_urls':['https://github.com/example/project/issues/123']}}],
             }
-            out=rt.wilson_complete(nightly,ext_result,output_cursor='EXT:1')
+            preflight=rt.wilson_submit(nightly,{**ext_result,'_wilson_control':'PREFLIGHT'},output_cursor='2026-09-25')
+            assert preflight['preflight'] and not preflight['completed']
+            assert rt.store.protocol_candidate(ext_pid) is None
+            checkpoint=rt.wilson_submit(nightly,{**ext_result,'_wilson_control':'CHECKPOINT'},output_cursor='2026-09-25')
+            assert checkpoint['draft_id'] and not checkpoint['completed']
+            assert rt.store.protocol_candidate(ext_pid) is None
+            try:
+                rt.wilson_submit(nightly,ext_result,output_cursor='WRONG-CURSOR')
+                raise AssertionError('caller changed server-owned cursor')
+            except RuntimeError as exc:
+                assert 'server-owned cursor' in str(exc)
+            assert rt.wilson_get(nightly)['status']=='CLAIMED'
+            out=rt.wilson_submit(nightly,ext_result,output_cursor='2026-09-25')
             assert out['status']=='DONE'
+            receipt=rt.wilson_get(nightly)['durable_receipt']
+            assert receipt['submission_sha256']==preflight['submission_sha256']
+            assert rt.wilson_submit(nightly,ext_result,output_cursor='2026-09-25')['idempotent_replay']
+            try:
+                rt.wilson_submit(nightly,{**ext_result,'summary':'changed'},output_cursor='2026-09-25')
+                raise AssertionError('terminal job accepted changed result')
+            except RuntimeError as exc:
+                assert 'terminal job' in str(exc)
             ext_snap=rt.store.protocol_candidate(ext_pid)
             assert ext_snap and ext_snap['state']=='CANDIDATE' and ext_snap['validation_stage']=='0/3'
             assert rt.conn.execute('select count(*) from doctor_v2_protocol_validation_episodes where protocol_id=?',(ext_pid,)).fetchone()[0]==0
@@ -176,19 +205,27 @@ def main():
             assert neg and not neg['success'] and neg['verified']
             w1=rt.enqueue_field_validation_wilson(101,neg,result)
             assert rt.claim_wilson(w1)
-            out=rt.wilson_complete(w1,{
+            negative_result={
                 'validations':[dict(neg)],
+                'case_reviews':[{'case_id':101,'disposition':'REJECTED','rejection_reason':'Functional verification failed','library_update_keys':['field-negative-101']}],
                 'library_updates':[{
                     'update_key':'field-negative-101',
                     'knowledge_type':'NEGATIVE_EVIDENCE',
                     'title':'Controlled Field validation failed its functional criterion',
-                    'source_scope':'INTERNAL',
+                    'source_scope':'INTERNAL','claim_class':'NEGATIVE_RESULT',
                     'disease_id':disease,
                     'component':'test',
                     'payload':{'case_id':101,'protocol_id':pid,'treatment_result':'FAILED'},
                     'provenance':{'field_case_id':101},
                 }],
-            },output_cursor='EXP:101')
+            }
+            try:
+                rt.wilson_submit(w1,{**negative_result,'validations':[dict(neg,success=True)]})
+                raise AssertionError('forged validation accepted')
+            except RuntimeError as exc:
+                assert 'server-attested Field fact' in str(exc)
+            assert rt.wilson_get(w1)['status']=='CLAIMED'
+            out=rt.wilson_submit(w1,negative_result)
             assert out['validation_results'][0]['validation_stage']=='0/3'
             assert out['validation_results'][0]['negative_episodes']==1
             cur=rt.conn.execute(
@@ -203,7 +240,7 @@ def main():
                 }
                 wid=rt.enqueue_wilson('HOURLY_REVIEW',{'required_validations':[val]},f'FIELD_VALIDATION:{101+n}')
                 assert rt.claim_wilson(wid)
-                out=rt.wilson_complete(wid,{'validations':[dict(val)]},output_cursor=f'EXP:{101+n}')
+                out=rt.wilson_submit(wid,{'validations':[dict(val)]},output_cursor=None)
                 assert out['validation_results'][0]['validation_stage']==f'{n}/3'
             snap=rt.store.protocol_candidate(pid)
             assert snap['state']=='VALIDATED_3_3' and snap['validation_stage']=='3/3'
