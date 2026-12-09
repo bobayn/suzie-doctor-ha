@@ -37,7 +37,7 @@ from doctor_v2_extension import V2Extension
 from protocol_factory import build_card as build_generated_protocol_card
 from wake_protocol import prepare as prepare_wake_protocol
 
-SERVER_VERSION = "0.2.29-v2-dev"
+SERVER_VERSION = "0.2.30-v2-dev"
 CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 ALLOWED_NETWORKS = [
     ipaddress.ip_network(network.strip())
@@ -823,6 +823,9 @@ class DoctorServer:
             raise web.HTTPBadRequest(text="invalid JSON") from exc
         if not isinstance(body, dict):
             raise web.HTTPBadRequest(text="JSON body must be an object")
+        from native_patient import PATHS
+        if client_id in self.config.get("native_readonly_clients",[]) and request.path not in PATHS:
+            raise web.HTTPForbidden(text="native patient is read-only")
         self.db.touch(client_id)
         return safe_structured(body), client
 
@@ -1889,6 +1892,15 @@ class DoctorServer:
                         if tool_name == "doctor.diagnose" and arguments["evidence"]["field_case_id"] != case_id:
                             raise JournalConflict("Field diagnostic Case mismatch")
                         scope["wake_read_call"] = call_id
+                if str(case["client_id"]) in self.config.get("native_readonly_clients",[]):
+                    from native_patient import allowed
+                    from wake_job_access import accepted_job
+                    if not (self.config.get("wake_transport") and scope.get("wake_read_call")
+                            and accepted_job("red",case_id)==scope["wake_read_call"]
+                            and self.v2_ext.runtime.conn.execute("SELECT 1 FROM doctor_v2_meta WHERE key=? AND value='verified-local-episode'",("wake_red_case:"+str(case_id),)).fetchone()
+                            and allowed(tool_name,arguments,case_id)):
+                        raise JournalConflict("native patient requires exact RED read-only command")
+                    scope["native_readonly"]=True
                 if tool_name=="doctor.diagnose":
                     from functional_contract import reject_model_contract
                     try:
@@ -1957,9 +1969,19 @@ class DoctorServer:
             except (ValueError,KeyError,TypeError,JournalNotFound,JournalConflict):
                 # Ordinary diagnostics still work; no probe/positive credit.
                 return None
+        def eligible(row):
+            if self.config.get("wake_transport") and not self.wake_command_eligible(row):return False
+            if client_id in self.config.get("native_readonly_clients",[]):
+                from native_patient import allowed
+                from wake_job_access import accepted_job
+                ctx=json.loads(row["trusted_context_json"]);args=json.loads(row["arguments_json"])
+                return bool(type(body.get("native_readonly_version")) is int and body["native_readonly_version"]==1 and ctx.get("native_readonly") is True
+                            and ctx.get("wake_read_call") and accepted_job("red",row["case_id"])==ctx["wake_read_call"]
+                            and allowed(row["tool_name"],args,row["case_id"]))
+            return True
         try:
             command = self.command_bridge.poll(
-                eligible=self.wake_command_eligible if self.config.get("wake_transport") else None,
+                eligible=eligible,
                 client_id=client_id,
                 lease_seconds=120,
                 prepare=prepare,
@@ -2031,6 +2053,15 @@ class DoctorServer:
                 raise CommandBridgeError("command result requires exact claimed command")
             from functional_contract import sanitize_client_result
             result=sanitize_client_result(before_command,result)
+            if client_id in self.config.get("native_readonly_clients",[]):
+                from native_patient import allowed
+                if not (before_command.get("trusted_context",{}).get("native_readonly") is True and allowed(before_command["tool_name"],before_command["arguments"],before_command["case_id"])):
+                    raise CommandBridgeError("native command is not authorized")
+                # Keep only the bounded observation/capability fields.
+                result={k:v for k,v in result.items() if k in {"result","native_readonly","version","compatible","diagnosis_allowed","treatment_allowed","tools","metrics","case_id","observed_at","units","verification","treatment_credit"}}
+                result["treatment_credit"]=False
+                result["treatment_allowed"]=False
+
             if str(before_command.get("tool_name") or "") == "doctor.action.request":
                 final_exec_state = "VERIFIED_FAIL"
                 if not error:
@@ -2411,6 +2442,13 @@ class DoctorServer:
         self, *, case_id:int, case:dict[str,Any], outcome:str, result:dict[str,Any]
     )->dict[str,Any]:
         problem=case.get("problem") if isinstance(case.get("problem"),dict) else {}
+        if str(case.get("client_id")) in self.config.get("native_readonly_clients",[]):
+            if str(outcome or "").upper() in {"SUCCESS","RESOLVED"}:
+                raise ValueError("native point observation cannot attest sustained recovery")
+            result=dict(result)
+            for key in ("new_protocol_evidence","successful_actions","verified_facts","experimental_validation","functional_verification"):
+                result.pop(key,None)
+            result["treatment_credit"]=False
         repair=problem.get("active_repair") if isinstance(problem.get("active_repair"),dict) else None
         original=problem.get("original_functional_criterion") or {}
         if original.get("type")=="ha_runtime_function" and str(outcome or "").upper() in {"SUCCESS","RESOLVED"}:
