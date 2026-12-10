@@ -11,6 +11,7 @@ from doctor_v2_live import DoctorV2Runtime
 from protocol_factory import build_card
 from case_journal import CaseJournal
 from command_bridge import ClientCommandBridge
+from test_validation_evidence import fixture as attested_fixture
 
 
 def main():
@@ -203,6 +204,11 @@ def main():
             }}
             neg=rt.normalize_field_validation_result(101,patient,result)
             assert neg and not neg['success'] and neg['verified']
+            # The canonical receipt is deliberately synthetic, but complete;
+            # a bare model assertion can no longer earn clinical credit.
+            recorded=attested_fixture(rt.conn,101,patient,pid,False)
+            neg["evidence"]=recorded["evidence"]
+            result["experimental_validation"]=neg
             w1=rt.enqueue_field_validation_wilson(101,neg,result)
             assert rt.claim_wilson(w1)
             negative_result={
@@ -233,11 +239,8 @@ def main():
             ).fetchone()
             assert cur and cur[0] == '60', 'validation Wilson output_cursor must not move FIELD_CASE_REPORTS cursor'
             for n in range(1,4):
-                val={
-                    'protocol_id':pid,'episode_key':f'field:{101+n}','source':'FIELD_CASE','internal_verified':True,
-                    'patient_id':f'{patient}-independent-{n}','field_case_id':str(101+n),'success':True,'verified':True,
-                    'evidence':{'verify':'PASS','n':n},
-                }
+                val=attested_fixture(rt.conn,101+n,f'{patient}-independent-{n}',pid,True)
+                val.update(source='FIELD_CASE',internal_verified=True)
                 wid=rt.enqueue_wilson('HOURLY_REVIEW',{'required_validations':[val]},f'FIELD_VALIDATION:{101+n}')
                 assert rt.claim_wilson(wid)
                 out=rt.wilson_submit(wid,{'validations':[dict(val)]},output_cursor=None)

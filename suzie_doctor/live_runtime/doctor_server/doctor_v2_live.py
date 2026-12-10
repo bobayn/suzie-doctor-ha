@@ -90,7 +90,7 @@ class DoctorV2Runtime:
         try:
             from knowledge_audit import audit
             science=audit(c,MASTER_KB_PATH.parent)
-            audit_summary={k:science[k] for k in ("status","counts","critical","note")}
+            audit_summary={k:science[k] for k in ("status","counts","critical","note","scientific_evidence")}
         except Exception as exc:
             audit_summary={"status":"CRITICAL","critical":[{"kind":"SCIENCE_AUDIT_UNAVAILABLE","detail":type(exc).__name__}]}
         return {
@@ -777,11 +777,14 @@ class DoctorV2Runtime:
             matched.append({
                 "protocol_id":str(raw["protocol_id"]),
                 "origin":str(raw.get("origin") or ""),
-                "state":str(raw.get("state") or ""),
+                "state":str(snap.get("state") or raw.get("state") or ""),
                 "disease_id":disease_id or None,
                 "validation_stage":str(snap.get("validation_stage") or "0/3"),
                 "verified_successes":int(snap.get("verified_successes") or 0),
                 "negative_episodes":int(snap.get("negative_episodes") or 0),
+                "raw_negative_episodes":int(snap.get("raw_negative_episodes") or 0),
+                "quarantined_negative_episodes":int(snap.get("quarantined_negative_episodes") or 0),
+                "excluded_episodes":int(snap.get("excluded_episodes") or 0),
                 "match_score":score,
                 "match_reasons":reasons,
                 "candidate":{
@@ -1027,6 +1030,18 @@ class DoctorV2Runtime:
         if not r:return None
         d=dict(r); d["batch"]=self._loads(d.pop("batch_json",None)); d["result"]=self._loads(d.pop("result_json",None))
         d["result_contract"]=wc.contract(d["mode"],int(d["batch"].get("knowledge_loop_contract_version") or 1))
+        from validation_evidence import assess_report
+        # View-only scientific adjudication; the canonical batch and its
+        # immutable required validation flags remain untouched.
+        reports=list(d["batch"].get("required_validations") or [])
+        for case_report in d["batch"].get("case_reports") or []:
+            if isinstance(case_report,dict):
+                result=case_report.get("result") or {}
+                if isinstance(result,dict) and isinstance(result.get("experimental_validation"),dict):
+                    reports.append(result["experimental_validation"])
+        d["clinical_evidence_review"]={"episodes":[assess_report(self.conn,r) for r in reports],
+            "usage":"Reported flags are historical facts, not efficacy credit. Only ELIGIBLE_SUCCESS / ELIGIBLE_NEGATIVE count. Other dispositions preserve operational observations, not proof of effective or ineffective treatment."}
+
         receipt=self.conn.execute("SELECT receipt_json FROM doctor_wilson_commit_receipts WHERE wilson_job_id=?",(int(job_id),)).fetchone()
         if receipt:d["durable_receipt"]=self._loads(receipt[0])
         draft=self.conn.execute("SELECT * FROM doctor_wilson_submission_drafts WHERE wilson_job_id=? ORDER BY updated_at DESC,draft_id DESC LIMIT 1",(int(job_id),)).fetchone()
@@ -1271,6 +1286,9 @@ class DoctorV2Runtime:
         batch=job["batch"]
         ids={int(x["case_id"]) for x in batch.get("case_reports",[]) if isinstance(x,dict) and x.get("case_id") is not None}
         if batch.get("case_id") is not None:ids.add(int(batch["case_id"]))
+        from routing_identity import linked_case_ids
+        for v in batch.get("required_validations") or []:
+            if isinstance(v,dict):ids.update(linked_case_ids(v.get("field_case_id")))
         if ids & quarantine_ids(self.conn):
             wc.fail("job_id","ROUTING_REVIEW_REQUIRED: quarantined clinical evidence requires separate review")
         result=wc.validate(job["mode"],batch,result)
