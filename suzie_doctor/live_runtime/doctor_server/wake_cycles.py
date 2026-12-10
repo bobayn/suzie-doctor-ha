@@ -242,6 +242,8 @@ def main():
     with sqlite3.connect(DB.as_uri()+'?mode=ro',uri=True) as source:
         source.execute('BEGIN')
         recover(b,source,rpc,at)
+        from wake_terminal_review import review_last_house
+        review_last_house(source,b.db,at)
         if sys.argv[1:]==['--recover-only']:
             return
         for (case_id,) in source.execute("""SELECT c.case_id FROM doctor_cases c JOIN doctor_v2_meta m

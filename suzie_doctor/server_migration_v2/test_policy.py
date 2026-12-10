@@ -107,6 +107,8 @@ def main() -> None:
     subprocess.run([sys.executable,str(repo_root/"suzie_doctor/server_migration_v2/test_functional_trace.py")],check=True)
     subprocess.run([sys.executable,"-m","unittest","-v","test_wake_requeued"],cwd=functional_contract.parent,check=True)
     subprocess.run([sys.executable,"-m","unittest","-v","test_validation_evidence"],cwd=functional_contract.parent,check=True)
+    subprocess.run([sys.executable,"-m","unittest","-v","test_wake_terminal_review"],cwd=functional_contract.parent,check=True)
+    subprocess.run([sys.executable,str(repo_root/"suzie_doctor/server_migration_v2/test_field_action_e2e.py")],check=True)
     print("PASS doctor_server_v2_policy")
 
 if __name__ == "__main__":
