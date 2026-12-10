@@ -37,7 +37,7 @@ from doctor_v2_extension import V2Extension
 from protocol_factory import build_card as build_generated_protocol_card
 from wake_protocol import prepare as prepare_wake_protocol
 
-SERVER_VERSION = "0.2.30-v2-dev"
+SERVER_VERSION = "0.2.31-v2-dev"
 CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 ALLOWED_NETWORKS = [
     ipaddress.ip_network(network.strip())
@@ -2391,6 +2391,10 @@ class DoctorServer:
             raise ValueError("reported Experimental treatment SUCCESS does not match signed execution result")
         if reported=="SUCCESS" and reported_verify=="PASS" and not (signed_verify_performed and signed_verify_passed):
             raise ValueError("Experimental validation PASS requires attested signed verify_performed=true and verify_passed=true")
+        if reported_verify in {"PASS","FAIL"} and not signed_verify_performed:
+            raise ValueError("Experimental PASS/FAIL requires actual signed verification; use NOT_RUN or INCONCLUSIVE")
+        if reported_verify=="FAIL" and execution.get("verify_passed") is not False:
+            raise ValueError("Experimental FAIL requires an actual failed signed verification")
         out=dict(report)
         evidence=dict(out.get("evidence") or {})
         evidence.update({

@@ -83,8 +83,22 @@ def audit(conn,root):
     for x in missing_validation:
         if x["job_status"]=="DONE":critical.append({"kind":"DONE_FIELD_VALIDATION_MISSING",**x})
     unreviewed_failed=[x for x in failed if not x["recovery_job_id"]]
+    from validation_evidence import rows as validation_rows, assess
+    from routing_identity import quarantine_ids
+    raw_validation=validation_rows(conn)
+    holds=quarantine_ids(conn)
+    dispositions=collections.Counter(assess(conn,v,holds) for v in raw_validation)
+    scientific={"raw_validation_episodes":len(raw_validation),
+        "raw_negative_episodes":sum(not v["success"] for v in raw_validation),
+        "raw_verified_success_episodes":sum(bool(v["success"] and v["verified"]) for v in raw_validation),
+        "eligible_positive_episodes":dispositions["ELIGIBLE_SUCCESS"],
+        "eligible_negative_episodes":dispositions["ELIGIBLE_NEGATIVE"],
+        "excluded_episodes":len(raw_validation)-dispositions["ELIGIBLE_SUCCESS"]-dispositions["ELIGIBLE_NEGATIVE"],
+        "routing_hold_cases":len(holds),"dispositions":dict(dispositions)}
+
     return {"status":"CRITICAL" if critical else "REVIEW_BACKLOG" if unreviewed_failed or uncovered or missing_validation else "OK",
         "critical":critical,
+        "scientific_evidence":scientific,
         "counts":{"master_incidents":len(master),"indexed_incidents":len(indexed),"linked_incidents":sum(bool(links.incident(i)) for i in master),"unclassified_incidents":sum(not links.incident(i) for i in master),
         "disease_drafts":len(links.protocol_drafts.keys()-links.diseases.keys()),"wilson_updates":len(actual_keys),"indexed_wilson_updates":len(indexed_keys),"failed_jobs":len(failed),"recovered_failed_jobs":len(failed)-len(unreviewed_failed),"unrecovered_failed_jobs":len(unreviewed_failed),
         "case_review_gaps_historical":len(coverage_gaps),"case_review_gaps_not_reviewed_elsewhere":len(uncovered),"missing_attested_validation":len(missing_validation),"commit_receipts":len(receipts),"publication_review_waiting":sum(v=="WAITING" for v in publications.values()),"protocol_candidates":len(pids)},

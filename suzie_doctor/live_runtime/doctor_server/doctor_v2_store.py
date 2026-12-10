@@ -508,24 +508,9 @@ class DoctorV2Store:
                     1 if success else 0,1 if verified else 0,self._json(evidence),
                 ),
             )
-            row = self.conn.execute(
-                """
-                SELECT
-                    COUNT(DISTINCT CASE WHEN success=1 AND verified=1 THEN
-                        CASE
-                            WHEN COALESCE(patient_id,'')<>'' THEN 'patient:'||patient_id
-                            WHEN COALESCE(installation_id_hash,'')<>'' THEN 'installation:'||installation_id_hash
-                            ELSE 'episode:'||episode_key
-                        END
-                    END) AS successes,
-                    SUM(CASE WHEN success=0 THEN 1 ELSE 0 END) AS negatives
-                FROM doctor_v2_protocol_validation_episodes
-                WHERE protocol_id=?
-                """,
-                (protocol_id,),
-            ).fetchone()
-            n = int(row["successes"] or 0)
-            negatives = int(row["negatives"] or 0)
+            from validation_evidence import statistics
+            counts=statistics(self.conn,protocol_id)
+            n=counts["verified_successes"]
             state = "FIELD_TESTING"
             if n == 1: state = "VALIDATED_1_3"
             elif n == 2: state = "VALIDATED_2_3"
@@ -535,8 +520,7 @@ class DoctorV2Store:
                 (state,protocol_id),
             )
             return {
-                "verified_successes": n,
-                "negative_episodes": negatives,
+                **counts,
                 "state": state,
                 "validation_stage": f"{min(n,3)}/3",
                 "publication_ready": state == "VALIDATED_3_3",
@@ -612,23 +596,13 @@ class DoctorV2Store:
         except Exception:
             item["candidate"] = {}
             item.pop("candidate_json", None)
-        counts = self.conn.execute(
-            """SELECT
-                   COUNT(DISTINCT CASE WHEN success=1 AND verified=1 THEN
-                       CASE
-                           WHEN COALESCE(patient_id,'')<>'' THEN 'patient:'||patient_id
-                           WHEN COALESCE(installation_id_hash,'')<>'' THEN 'installation:'||installation_id_hash
-                           ELSE 'episode:'||episode_key
-                       END
-                   END) AS successes,
-                   SUM(CASE WHEN success=0 THEN 1 ELSE 0 END) AS negatives
-               FROM doctor_v2_protocol_validation_episodes WHERE protocol_id=?""",
-            (str(protocol_id),),
-        ).fetchone()
-        successes = int(counts["successes"] or 0)
-        item["verified_successes"] = successes
-        item["negative_episodes"] = int(counts["negatives"] or 0)
-        item["validation_stage"] = f"{min(successes,3)}/3"
+        from validation_evidence import statistics
+        item.update(statistics(self.conn,protocol_id))
+        # A raw legacy stage is not proof of publication eligibility.
+        item["recorded_state"]=item["state"]
+        if item["state"] in {"VALIDATED_1_3","VALIDATED_2_3","VALIDATED_3_3"}:
+            n=item["verified_successes"]
+            item["state"]="FIELD_TESTING" if n==0 else f"VALIDATED_{min(n,3)}_3"
         return item
 
     def enqueue_publication_review(
@@ -636,7 +610,7 @@ class DoctorV2Store:
         manage_transaction: bool = True,
     ) -> dict[str, Any]:
         candidate = self.protocol_candidate(protocol_id)
-        if not candidate or str(candidate.get("state")) != "VALIDATED_3_3":
+        if not candidate or str(candidate.get("state")) != "VALIDATED_3_3" or int(candidate.get("verified_successes",0))<3:
             raise DoctorV2StateError("publication requires VALIDATED_3_3")
         def apply() -> None:
             self.conn.execute(

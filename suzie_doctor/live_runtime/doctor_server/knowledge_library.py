@@ -457,8 +457,16 @@ class DoctorKnowledgeLibrary:
         ranked: dict[str, list[tuple[float, dict[str, Any], list[str]]]] = defaultdict(list)
         from routing_identity import quarantine_ids, linked_case_ids
         held=quarantine_ids(self.conn)
+        from validation_evidence import rows as validation_rows, assess, library_disposition
+        episode_map={str(v["validation_id"]):assess(self.conn,v,held) for v in validation_rows(self.conn)}
+        from collections import Counter
+        evidence_projection=Counter()
         for row in self.conn.execute("SELECT * FROM doctor_knowledge_items"):
             raw = dict(row)
+            disposition=library_disposition(self.conn,raw,episode_map,held)
+            evidence_projection[disposition]+=1
+            if disposition not in {"REFERENCE","OPERATIONAL_REFERENCE","ELIGIBLE_SUCCESS","ELIGIBLE_NEGATIVE"}:
+                continue
             try: case_links=linked_case_ids(json.loads(raw.get("supporting_cases_json") or "[]"))
             except (ValueError,TypeError): case_links=set()
             if case_links & held:
@@ -500,7 +508,13 @@ class DoctorKnowledgeLibrary:
                 "linked_disease_ids": sorted(item_diseases),
                 "score": round(score, 3),
             }
-            ranked[raw["knowledge_type"]].append((score, item, reasons))
+            item["evidence_disposition"]=disposition
+            item["treatment_efficacy_credit"]=disposition in {"ELIGIBLE_SUCCESS","ELIGIBLE_NEGATIVE"}
+            if disposition=="OPERATIONAL_REFERENCE":
+                item["knowledge_type"]="REFERENCE_ONLY"
+                item["recorded_knowledge_type"]=raw["knowledge_type"]
+                item["reference_warning"]="Historical operational observation or avoidance advice; not a verified negative treatment episode."
+            ranked[item["knowledge_type"]].append((score, item, reasons))
         out = {name: [] for name in GROUPS.values()}
         for ktype, group in GROUPS.items():
             vals = sorted(ranked.get(ktype, []), key=lambda x: (-x[0], str(x[1].get("title") or "")))[:limit]
@@ -537,4 +551,4 @@ class DoctorKnowledgeLibrary:
                 "affected_versions": affected_versions[:20],
                 "known_failure_modes": failure_modes,
                 "relevant_external_sources": relevant_sources[:20],
-                "stats": {"items_by_type": stats, "excluded_v2_legacy_from_experimental": int(excluded)}}
+                "stats": {"items_by_type": stats, "raw_items_by_type": stats, "scientific_projection":dict(evidence_projection), "excluded_v2_legacy_from_experimental": int(excluded)}}
