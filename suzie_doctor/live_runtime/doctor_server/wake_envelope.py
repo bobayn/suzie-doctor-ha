@@ -51,6 +51,7 @@ def build(db,role,now,case_ids=(),*,wilson_mode=None,exclude_house_ids=(),wilson
                     raise ValueError('Missing House decision')
         key=role+'-'+'-'.join(map(str,ids))
         task=('Экстренный вызов напрямую к ДС. ' if role=='red' else 'Единый плановый пакет ДС. ')+'Актуализируй состояние и работай через штатный CASE-контракт. ID CASE: '+','.join(map(str,ids))
+        if role=='red':task+=' Нативный пациент: точечные наблюдения не доказывают устойчивое восстановление. При отсутствии такой проверки заверши HUMAN_REQUIRED с типом MISSING_CAPABILITY, capability=native.sustained_recovery и конкретной причиной; не оставляй VERIFYING и не заявляй успешное лечение.'
     return dict(op='submit',project=PROJECTS[role],priority=PRIORITY[role],request_key='doctor-'+key,task=task)
 
 if __name__=='__main__':

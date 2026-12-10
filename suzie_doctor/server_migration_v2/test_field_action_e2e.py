@@ -10,7 +10,7 @@ APPROOT=ROOT/'suzie_doctor/rootfs/app'
 sys.path.insert(0,str(LIVE))
 sys.path.insert(0,str(APPROOT))
 from command_bridge import ClientCommandBridge
-from case_journal import CaseJournal
+from case_journal import CaseJournal, JournalConflict
 from doctor_v2_live import DoctorV2Runtime
 from suzie_doctor.protocol_engine import ProtocolEngine
 from suzie_doctor.repair_identity import repair_identity, repair_verify_criterion
@@ -101,7 +101,8 @@ def main():
     assert 'active_keys.add(problem_key)' in server
     assert 'repair_verify_criterion(identity)' in server
     assert 'current_field_case_id=NULL' not in (LIVE/'doctor_v2_live.py').read_text().split('def journal_to_house',1)[1].split('def customer_feed',1)[0]
-    assert 'active_field_case_for_house' in extension
+    assert 'active_case_for_problem(str(job["patient_id"]),result["canonical_problem_key"]' in extension
+    assert 'active_field_case_for_house' not in extension
     assert 'merge_house_evidence' in extension
     assert 'resolution_fingerprint' in extension
     assert 'FIELD_CASE_DIAGNOSTIC' in doctor_mcp
@@ -243,7 +244,7 @@ def main():
         jid=int(first['house_job_id']); rt.role_acquire('HOUSE',f'house:{jid}'); rt.dialog_open('dd1','HOUSE',f'house:{jid}','house',1); assert rt.claim_house(jid,'dd1')
         dec=rt.house_decide(jid,{'finding_class':'INCIDENT','significance':'HIGH','decision':'DISPATCH_SUZIE','field_priority':'HIGH'})
         rt.mark_resolution_house_decision(jid,{'decision':'DISPATCH_SUZIE'})
-        case,_=j.escalate(client_id='patient-dedup',source_key=f"v2-house-decision:{dec['decision_id']}",source_request_id=None,summary='repair field',problem={'problem_key':'repair:hassio:x','field_action_capabilities':['mount.reload']},priority=75)
+        case,_=j.escalate(client_id='patient-dedup',source_key=f"v2-house-decision:{dec['decision_id']}",source_request_id=None,summary='repair field',problem={'problem_key':'repair:hassio:x','canonical_problem_key':'repair:hassio:x','trigger_event_id':first['event_id'],'house_job_id':jid,'house_decision_id':dec['decision_id'],'field_action_capabilities':['mount.reload']},priority=75)
         rt.set_field_legacy_case(int(dec['field_queue']['queue_id']),int(case['case_id']))
         same=rt.journal_to_house('patient-dedup','repair',payload,fingerprint='repair:hassio:x',priority=85)
         assert same['deduplicated'] is True and same['legacy_case_id']==case['case_id'] and same['field_status']=='ASSIGNED'
@@ -253,11 +254,20 @@ def main():
         jid2=int(second['house_job_id']); rt.role_acquire('HOUSE',f'house:{jid2}'); rt.dialog_open('dd2','HOUSE',f'house:{jid2}','house',1); assert rt.claim_house(jid2,'dd2')
         dec2=rt.house_decide(jid2,{'finding_class':'INCIDENT','significance':'HIGH','decision':'DISPATCH_SUZIE','field_priority':'HIGH','problem_key':'repair:hassio:x'})
         rt.mark_resolution_house_decision(jid2,{'decision':'DISPATCH_SUZIE','resolution_fingerprint':'repair:hassio:x'})
-        found=rt.active_field_case_for_house(jid2,'repair:hassio:x'); assert found and found['case_id']==case['case_id']
-        merged=j.merge_house_evidence(case['case_id'],{'house_job_id':jid2,'house_decision_id':dec2['decision_id'],'field_action_capabilities':['mount.reload','core.restart']})
-        rt.set_field_legacy_case(int(dec2['field_queue']['queue_id']),int(case['case_id']))
-        assert merged['case_id']==case['case_id'] and len(merged['problem']['related_house_updates'])==1
-        assert rt.conn.execute("select count(*) from doctor_cases where state not in ('RESOLVED','FAILED','HUMAN_REQUIRED','CANCELLED')").fetchone()[0]==1
+        # Related Repair evidence does not own the runtime event.
+        assert rt.active_case_for_problem('patient-dedup','ha_error:y') is None
+        try:
+            j.merge_house_evidence(case['case_id'],{'house_job_id':jid2,'house_decision_id':dec2['decision_id'],'canonical_problem_key':'ha_error:y'})
+            raise AssertionError('cross-problem merge accepted')
+        except JournalConflict:
+            pass
+        second_case,_=j.escalate(client_id='patient-dedup',source_key=f"v2-house-decision:{dec2['decision_id']}",source_request_id=None,summary='separate runtime failure',problem={'problem_key':'ha_error:y','canonical_problem_key':'ha_error:y','trigger_event_id':second['event_id'],'house_job_id':jid2,'house_decision_id':dec2['decision_id']},priority=75)
+        rt.set_field_legacy_case(int(dec2['field_queue']['queue_id']),int(second_case['case_id']))
+        assert second_case['case_id']!=case['case_id']
+        from routing_identity import validate_case_route
+        assert validate_case_route(rt.conn,case['case_id'])
+        assert validate_case_route(rt.conn,second_case['case_id'])
+        assert rt.conn.execute("select count(*) from doctor_cases where state not in ('RESOLVED','FAILED','HUMAN_REQUIRED','CANCELLED')").fetchone()[0]==2
     with TemporaryDirectory() as td:
         rt=DoctorV2Runtime(Path(td)/'rotated-repair.db',LIVE/'doctor_v2_schema.sql')
         semantic_fp='repair:hassio:semantic:issue_mount_mount_failed:abc123'

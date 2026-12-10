@@ -37,7 +37,7 @@ from doctor_v2_extension import V2Extension
 from protocol_factory import build_card as build_generated_protocol_card
 from wake_protocol import prepare as prepare_wake_protocol
 
-SERVER_VERSION = "0.2.31-v2-dev"
+SERVER_VERSION = "0.2.32-v2-dev"
 CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 ALLOWED_NETWORKS = [
     ipaddress.ip_network(network.strip())
@@ -1428,24 +1428,11 @@ class DoctorServer:
         self.v2_ext.sync_field_slots()
 
     def wake_reap_eligible(self, case, ledger_path=None):
-        # Only read-only interrupted assignments; uncertain execution is never replayed.
-        if case["state"] != "CLAIMED" or not str(case["dialog_id"] or "").startswith("wake:"):
-            return False
-        call_id = str(case["dialog_id"])[5:]
+        from wake_terminal_review import expired_readonly_case
         from wake_job_access import LEDGER
         path = Path(ledger_path) if ledger_path is not None else LEDGER
-        with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=2) as db:
-            rows = db.execute("""SELECT d.state FROM delivery d JOIN assigned a USING(request_key)
-                WHERE d.call_id=? AND a.job_id=? AND a.role IN ('field','red')""",
-                (call_id, int(case["case_id"]))).fetchall()
-        if len(rows) != 1 or rows[0][0] not in ("WAITING", "FAILED", "COMPLETED", "TIMEOUT", "CANCELLED"):
-            return False
-        commands = self.journal.conn.execute(
-            "SELECT tool_name,status,arguments_json FROM doctor_client_commands WHERE case_id=?",
-            (int(case["case_id"]),)).fetchall()
-        return all(c["status"] in ("COMPLETED","FAILED","CANCELLED")
-                   and valid_wake_read_args(c["tool_name"],json.loads(c["arguments_json"]))
-                   for c in commands)
+        with sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=2) as db:
+            return expired_readonly_case(self.journal.conn,db,case)
 
     async def wake_recovery_loop(self):
         while True:
@@ -2448,7 +2435,7 @@ class DoctorServer:
         problem=case.get("problem") if isinstance(case.get("problem"),dict) else {}
         if str(case.get("client_id")) in self.config.get("native_readonly_clients",[]):
             if str(outcome or "").upper() in {"SUCCESS","RESOLVED"}:
-                raise ValueError("native point observation cannot attest sustained recovery")
+                raise ValueError("native point observation cannot attest sustained recovery; use HUMAN_REQUIRED with human_requirement.type=MISSING_CAPABILITY, capability=native.sustained_recovery, and concrete reason. Do not report treatment success.")
             result=dict(result)
             for key in ("new_protocol_evidence","successful_actions","verified_facts","experimental_validation","functional_verification"):
                 result.pop(key,None)
